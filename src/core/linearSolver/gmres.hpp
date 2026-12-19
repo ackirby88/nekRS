@@ -145,7 +145,9 @@ public:
       // test for exit conditions
       if (this->rNorm < tol || Niter > maxIter) {
         if (!iR) {
-          updateSolution(NiterInner, false);
+          // right preconditioning: the correction is M^{-1} V y, so the preconditioner must be applied
+          // here too (skipping it returned V y and made the non-flexible solver inaccurate)
+          updateSolution(NiterInner);
         }
         break;
       }
