@@ -4,6 +4,8 @@
 #include "RANSktau.hpp"
 #include "linAlg.hpp"
 
+#include <limits>
+
 // private members
 namespace
 {
@@ -355,7 +357,7 @@ void RANSktau::updateSourceTerms()
                 scalar->o_EXT + scalar->fieldOffsetScan[kFieldIndex]);
 }
 
-void RANSktau::setup(int ifld, std::string modelIn)
+void RANSktau::setup(int ifld, std::string modelIn, const std::vector<int> &wallIDs)
 {
   static bool isInitialized = false;
   if (isInitialized) {
@@ -421,7 +423,7 @@ void RANSktau::setup(int ifld, std::string modelIn)
   auto mesh = nrs->fluid->mesh;
 
   if (model != "KTAU") {
-    std::vector<int> wbID;
+    std::vector<int> wbID = wallIDs;
     for (auto &[key, bcID] : platform->app->bc->bIdToTypeId()) {
       const auto field = key.first;
       if (field == "fluid velocity") {
@@ -429,6 +431,9 @@ void RANSktau::setup(int ifld, std::string modelIn)
           wbID.push_back(key.second + 1);
         }
       }
+    }
+    if (wbID.empty()) {
+      wbID.push_back(std::numeric_limits<int>::max()); // no wall: matches no boundary
     }
     o_wbID = platform->device.malloc<int>(wbID.size(), wbID.data());
 

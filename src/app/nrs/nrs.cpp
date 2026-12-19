@@ -401,7 +401,7 @@ void nrs_t::setupNeknek()
              "%s\n",
              "constant flow rate support not supported");
 
-  int nSessions, sessionID;
+  int nSessions = 1, sessionID = 0;
   platform->options.getArgs("NEKNEK NUMBER OF SESSIONS", nSessions);
   platform->options.getArgs("NEKNEK SESSION ID", sessionID);
 

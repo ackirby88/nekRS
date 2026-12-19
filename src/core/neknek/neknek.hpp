@@ -20,6 +20,8 @@ public:
   dlong offset;
   occa::memory o_field;
 
+  occa::memory o_external; // see useExternalValues
+
   occa::memory o_intVal;
 
   int intValFieldIndex(int is) const
@@ -177,6 +179,20 @@ public:
  
   void setup();
 
+  // The values at the interpolation boundaries are not interpolated from other sessions but
+  // given by the caller (a coupling driver). To be set before the application is set up.
+  static inline bool useExternalValues = false;
+
+  // One value per boundary point and component (npt() x components, component-wise).
+  // They are used, as if they came from the other sessions, until the next call.
+  void setExternalValues(const std::string& name, const std::vector<dfloat>& values);
+
+  // volume node of each boundary point
+  const std::vector<dlong>& boundaryNodes() const
+  {
+    return boundaryNodes_;
+  }
+
 private:
   std::vector<field_t> fields_;
 
@@ -191,6 +207,7 @@ private:
   bool globalMovingMesh;
 
   std::vector<int> intBIDs;
+  std::vector<dlong> boundaryNodes_;
 
   mesh_t* mesh;
 

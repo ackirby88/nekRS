@@ -141,6 +141,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(powerpc|ppc)64le" OR CMAKE_SYSTEM_PROCESSOR
 endif()
 
 set(OCCA_ENABLE_CUDA ON CACHE BOOL "Enable OCCA CUDA support")
+# nvcc supports fewer host compilers than nekRS (e.g. not Intel icpx)
+set(NEKRS_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "Host compiler used by nvcc (-ccbin)")
+set(NEKRS_CUDA_HOST_FLAGS "" CACHE STRING "Extra nvcc flags for HYPRE, e.g. -I<MPI include dir> if the host compiler is not an MPI wrapper")
 set(OCCA_ENABLE_HIP ON CACHE BOOL "Enable OCCA HIP support")
 set(OCCA_ENABLE_DPCPP ON CACHE BOOL "Enable OCCA SYCL support")
 set(OCCA_ENABLE_OPENCL OFF CACHE BOOL "Enable OCCA OpenCL support")
@@ -364,6 +367,8 @@ if (NEKRS_BUILD_FLOAT)
     ARCHIVE DESTINATION lib
   )
 endif()
+
+include(cmake/wake3d.cmake)
 
 include(cmake/install_kernels.cmake)
 

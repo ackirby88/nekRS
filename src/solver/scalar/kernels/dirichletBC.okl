@@ -99,6 +99,7 @@
             const int neknekId = neknekPoints[idM];
             if (neknekScalarIndex >= 0) {
               bc.sScalarInt = neknekS[neknekId + neknekScalarIndex * neknekOffset];
+              bc.sScalar = bc.sScalarInt; // default, udfDirichlet may change it
             }
             if (neknekUInitialized) {
               bc.uxFluidInt = neknekU[neknekId + 0 * neknekOffset];

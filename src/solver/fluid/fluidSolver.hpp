@@ -122,6 +122,10 @@ public:
   std::function<occa::memory(double)> userImplicitLinearTerm = nullptr;
   std::function<occa::memory(double, int)> userAdvectionTerm = nullptr;
 
+  // adds to the (mass weighted) right-hand side of the velocity solve only, for instance the
+  // explicit part of a userImplicitLinearTerm; unlike userSource the pressure does not see it
+  std::function<void(double, occa::memory &)> userVelocityRhs = nullptr;
+
   occa::memory o_U;
   occa::memory o_Ue;
   occa::memory o_div;

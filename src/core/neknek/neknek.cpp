@@ -27,9 +27,19 @@ neknek_t::neknek_t(mesh_t *_mesh, dlong nsessions, dlong sessionID)
 void neknek_t::setup()
 {
   if (platform->comm.mpiRank() == 0) {
-    printf("found %d sessions\n", nsessions_);
+    if (useExternalValues) {
+      printf("boundary values are set externally\n");
+    } else {
+      printf("found %d sessions\n", nsessions_);
+    }
     std::fflush(stdout);
   }
+
+  nekrsCheck(useExternalValues && multirate(),
+             platform->comm.mpiCommParent(),
+             EXIT_FAILURE,
+             "%s\n",
+             "multirate time stepping does not support external boundary values!");
 
   nekrsCheck(fields_.size() < 1,
              platform->comm.mpiCommParent(),
@@ -129,6 +139,9 @@ void neknek_t::setup()
       nStates++;
     }
     field.o_intVal = platform->device.malloc<dfloat>(field.o_filter.size() * intValOffset_ * nStates);
+    if (useExternalValues) {
+      field.o_external = platform->device.malloc<dfloat>(field.o_filter.size() * intValOffset_);
+    }
   }
 
   if (platform->comm.mpiRank() == 0) {
@@ -208,9 +221,12 @@ void neknek_t::findIntPoints()
 {
   const dlong sessionID = sessionID_;
 
-  interpolator.reset();
-  interpolator = std::make_shared<pointInterpolation_t>(mesh, platform->comm.mpiCommParent(), true, intBIDs);
-  interpolator->setTimerName("neknek_t::");
+  if (!useExternalValues) {
+    interpolator.reset();
+    interpolator =
+        std::make_shared<pointInterpolation_t>(mesh, platform->comm.mpiCommParent(), true, intBIDs);
+    interpolator->setTimerName("neknek_t::");
+  }
 
   this->o_x_ = platform->device.malloc<dfloat>(this->npt_);
   this->o_y_ = platform->device.malloc<dfloat>(this->npt_);
@@ -247,6 +263,7 @@ void neknek_t::findIntPoints()
             neknekZ[ip] = z[idM];
             session[ip] = sessionID;
             pointMap[idM] = ip;
+            boundaryNodes_.push_back(idM);
             ++ip;
           }
         }
@@ -254,10 +271,12 @@ void neknek_t::findIntPoints()
     }
   }
 
-  this->interpolator->setPoints(neknekX, neknekY, neknekZ, session);
+  if (!useExternalValues) {
+    this->interpolator->setPoints(neknekX, neknekY, neknekZ, session);
 
-  const auto verboseLevel = pointInterpolation_t::VerbosityLevel::Detailed;
-  this->interpolator->find(verboseLevel);
+    const auto verboseLevel = pointInterpolation_t::VerbosityLevel::Detailed;
+    this->interpolator->find(verboseLevel);
+  }
 
   this->o_x_.copyFrom(neknekX.data());
   this->o_y_.copyFrom(neknekY.data());
@@ -290,8 +309,32 @@ void neknek_t::updateBoundary(int tstep, int stage, dfloat *dt, double time)
   platform->timer.toc("neknek update boundary");
 }
 
+void neknek_t::setExternalValues(const std::string &name, const std::vector<dfloat> &values)
+{
+  auto it = std::find_if(fields_.begin(), fields_.end(), [&](const field_t &f) { return f.name == name; });
+  if (it == fields_.end()) {
+    throw std::runtime_error("Field not found: " + name);
+  }
+  const size_t nComponents = it->filter.size();
+  if (!it->o_external.isInitialized() || values.size() != nComponents * npt_) {
+    throw std::runtime_error("unexpected external boundary values of " + name);
+  }
+  if (npt_ == 0) {
+    return;
+  }
+  for (size_t i = 0; i < nComponents; i++) {
+    it->o_external.copyFrom(values.data() + i * npt_, npt_, i * intValOffset_);
+  }
+}
+
 occa::memory neknek_t::partitionOfUnity()
 {
+  nekrsCheck(useExternalValues,
+             platform->comm.mpiCommParent(),
+             EXIT_FAILURE,
+             "%s\n",
+             "no partition of unity with external boundary values!");
+
   if (!this->o_partition_.isInitialized()) {
     this->o_partition_ = platform->device.malloc<dfloat>(mesh->Nlocal);
   }
@@ -396,6 +439,18 @@ void neknek_t::extrapolate(int tstep, dfloat *dt)
 
 void neknek_t::exchange(bool allTimeStates, bool lagState)
 {
+  if (useExternalValues) {
+    if (npt_) {
+      for (auto &&field : fields_) {
+        field.o_intVal.copyFrom(field.o_external, field.o_filter.size() * intValOffset_);
+      }
+      if (lagState) {
+        lag();
+      }
+    }
+    return;
+  }
+
   // do not invoke barrier in timer_t::tic
   platform->timer.tic("neknek sync");
   MPI_Barrier(platform->comm.mpiCommParent());

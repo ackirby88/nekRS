@@ -132,6 +132,11 @@
             bc.uxFluidInt = neknekU[neknekId + 0 * neknekOffset];
             bc.uyFluidInt = neknekU[neknekId + 1 * neknekOffset];
             bc.uzFluidInt = neknekU[neknekId + 2 * neknekOffset];
+
+            // default, udfDirichlet may change it
+            bc.uxFluid = bc.uxFluidInt;
+            bc.uyFluid = bc.uyFluidInt;
+            bc.uzFluid = bc.uzFluidInt;
           }
 
           udfDirichlet(&bc);

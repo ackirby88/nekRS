@@ -418,6 +418,10 @@ void fluidSolver_t::solveVelocity(double time, int stage)
       platform->linAlg->axpbyMany(mesh->Nlocal, mesh->dim, fieldOffset, -1.0, o_rhoSplitTerm, 1.0, o_rhs);
     }
 
+    if (userVelocityRhs) {
+      userVelocityRhs(time, o_rhs);
+    }
+
     return o_rhs;
   }();
 
