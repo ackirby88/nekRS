@@ -254,9 +254,9 @@ void userSource(double time)
 void userProperties(double time)
 {
   auto mesh = nrs->meshV;
-  dfloat mueLam, condLam;
+  dfloat mueLam = 0, condLam = 0;
   platform->options.getArgs("FLUID VISCOSITY", mueLam);
-  platform->options.getArgs("SCALAR00 DIFFUSIVITY", condLam);
+  platform->options.getArgs("SCALAR00 DIFFUSIONCOEFF", condLam);
   auto o_S = nrs->strainRate();
   smagorinsky(mesh->Nlocal,
               nrs->fluid->fieldOffset,
@@ -339,8 +339,11 @@ void writeProfiles(double time, int tstep)
 void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
 {
   setupAide &options = platform->options;
-  dfloat cond;
-  options.getArgs("SCALAR00 DIFFUSIVITY", cond);
+  // the scalar's diffusion coefficient (examples/gabls1 reads "SCALAR00 DIFFUSIVITY", which this nekRS does
+  // not set: cond stays uninitialized there, differs between ranks and can be NaN)
+  dfloat cond = 0;
+  nekrsCheck(!options.getArgs("SCALAR00 DIFFUSIONCOEFF", cond), MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
+             "SCALAR00 DIFFUSIONCOEFF not set");
   const dfloat g = 9.81;
 
   GACC = LREF * g / (UREF * UREF);

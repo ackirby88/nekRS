@@ -6,16 +6,15 @@ for dg4est (Phase 9b of the ABL plan). Coarse versions first.
 ```
 python3 make_case.py --list
 python3 make_case.py gabls1 <dir> [--key value ...]     # [CASEDATA] or run settings (end_time [s], num_steps, order, dt, ...)
-cd <dir> && mpiexec -n 1 nekrs --setup abl.par --backend CUDA --build-only <ranks>
 cd <dir> && mpiexec -n <ranks> nekrs --setup abl.par --backend CUDA --device-id LOCAL-RANK
 python3 compare_wall.py <dir>/wall.dat <reference>/wall.dat    # windowed means and ratios
 ```
 
-On Derecho, compile on one rank first (`--build-only`): with a fresh cache, compilation spread over 4
-ranks has twice left kernels that could not be loaded (`Cannot load kernel <...>`), also for
-`examples/gabls1` unchanged.
-
-`make_case.py` writes the box mesh `abl.re2`, `abl.par` and copies `abl.udf`, `abl.oudf`.
+Note on `examples/gabls1`: its udf reads the scalar's diffusion coefficient as `SCALAR00 DIFFUSIVITY`,
+which this nekRS no longer sets (`SCALAR00 DIFFUSIONCOEFF`). The variable stays uninitialized, so the
+top flux define `p_cond` differs between ranks or is NaN: kernels then fail to compile or to load
+(`Cannot load kernel <coriolis>`) with more than one rank, and the top heat flux is wrong even when they
+load. `abl.udf` reads the right key.
 
 ## Conventions
 * y is the vertical; x and z are horizontal and periodic. Boundary ids: 1 top, 2 ground.
