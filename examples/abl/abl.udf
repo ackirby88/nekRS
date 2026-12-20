@@ -1,0 +1,604 @@
+// Atmospheric boundary layer over flat ground: a reusable nekRS case, generalized from examples/gabls1.
+//
+// Conventions
+//   * y is the vertical (nekRS mesh); x and z are horizontal and periodic. Boundary ids: 1 top, 2 ground.
+//   * Inputs in [CASEDATA] are dimensional (m, m/s, K, s); the case runs nondimensionally with the length
+//     lref, the velocity uref and the time lref/uref. temp = theta/theta_ref - 1.
+//   * The ground is a planar-averaged Monin-Obukhov wall model at the height z1 (as the example: the
+//     plane-averaged velocity and temperature at the ground nodes stand for z1): stable conditions with
+//     the linear (Businger) functions, closed form as the example; unstable with the Businger-Dyer
+//     functions, by fixed-point iteration. Surface: prescribed temperature (initial value and cooling
+//     rate) or prescribed kinematic heat flux.
+//   * Closures: "mfev" (high-pass filter relaxation in the .par plus the mean-field eddy viscosity of the
+//     example), "smagorinsky" (Cs, with Mason-Thomson wall damping, through the variable viscosity),
+//     "none" (filter only).
+//
+// [CASEDATA] keys (defaults in brackets; make_case.py writes them):
+//   lref uref theta_ref                      scales [100 m, 8 m/s, theta at the ground]
+//   xlen ylen zlen                           domain [m]
+//   number_elements_x/_y/_z
+//   ug_x ug_z                                geostrophic wind [m/s]
+//   latitude omega coriolis_horizontal       [deg, 7.2921159e-5 1/s, 1]: 0 drops the 2 Omega cos(lat) terms
+//   theta_heights theta_values               initial theta(height), piecewise linear, constant beyond the ends
+//   theta_top_gradient                       [K/m] flux of theta through the top
+//   theta_perturb theta_perturb_height       [K, m] sin(kx x) sin(kz z) below the height (example: 0.1 K, 50 m)
+//   theta_perturb_kx theta_perturb_kz        [23, 13] modes over the box
+//   surface_mode                             cooling | flux
+//   surface_theta surface_cooling_rate       [K, K/h]  (cooling)
+//   surface_heat_flux                        [K m/s]   (flux; > 0 heats the air)
+//   z0 z1 kappa beta_m beta_h gamma_m gamma_h  [0.1 m, 1 m, 0.4, 4.8, 7.8, 16, 16]
+//   closure                                  mfev | smagorinsky | none
+//   cs prandtl_turb                          [0.135, 1/3] (smagorinsky)
+//   top_bc                                   dirichlet (geostrophic wind) | slip   (make_case.py: boundaryTypeMap)
+//   sponge sponge_start sponge_rate          none | exp (the example: exp(-ylen (ylen - y)) in lref units) | rayleigh [m, 1/s]
+//   start_time_statistics                    [s]
+#include "tavg.hpp"
+#include <numeric>
+#include <sstream>
+
+std::unique_ptr<tavg> avg;
+
+static deviceMemory<dfloat> o_divTau;
+static deviceMemory<dfloat> o_lam2;
+
+static double LREF, UREF, TREF, tREF, GACC;
+static double XLEN, YLEN, ZLEN;
+static int NUMBER_ELEMENTS_X, NUMBER_ELEMENTS_Y, NUMBER_ELEMENTS_Z;
+static double UGX, UGZ, LAT, OMEGA = 7.2921159e-5;
+static int CORIOLIS_HORIZONTAL = 1;
+static std::vector<double> THETA_Z, THETA_V;
+static double THETA_TOP_GRAD = 0, THETA_PERT = 0, THETA_PERT_H = 50;
+static int THETA_PERT_KX = 23, THETA_PERT_KZ = 13;
+static std::string SURFACE_MODE = "cooling", CLOSURE = "mfev", SPONGE = "none";
+static double TS0 = 0, SCR = 0, QS = 0;
+static double Z0 = 0.1, Z1 = 1.0, KAPPA = 0.4, BETAM = 4.8, BETAH = 7.8, GAMMAM = 16, GAMMAH = 16;
+static double CS = 0.135, PRT = 1.0 / 3.0;
+static double SPONGE_START = 0, SPONGE_RATE = 0;
+static double startTimeStatistics = 1e30;
+
+// derived, nondimensional
+static double T0S, SCOOLRATE, ZWALL, QSN;
+static dfloat maxDt0 = -1;
+
+#ifdef __okl__
+
+void udfDirichlet(bcData *bc)
+{
+  if (isField("fluid velocity")) {
+    bc->uxFluid = p_UgX;
+    bc->uyFluid = 0.0;
+    bc->uzFluid = p_UgZ;
+  }
+}
+
+void udfNeumann(bcData *bc)
+{
+  if (isField("fluid velocity")) {
+    const dfloat invMagUWall = 1 / bc->usrwrk[1];
+    const dfloat uTau = bc->usrwrk[3];
+
+    const dfloat ut1x = bc->uxFluid * bc->t1x + bc->uyFluid * bc->t1y + bc->uzFluid * bc->t1z;
+    const dfloat ut2x = bc->uxFluid * bc->t2x + bc->uyFluid * bc->t2y + bc->uzFluid * bc->t2z;
+
+    bc->tr1 = -ut1x * invMagUWall * uTau * uTau;
+    bc->tr2 = -ut2x * invMagUWall * uTau * uTau;
+  } else if (isField("scalar temperature")) {
+    bc->fluxScalar = p_cond * p_TsGrad;
+    if (bc->id == 2) {
+#if p_surfaceFlux
+      bc->fluxScalar = p_qs;
+#else
+      // surface flux -u_tau theta_tau, distributed by the local over the mean temperature difference
+      const dfloat thts = bc->usrwrk[0];
+      const dfloat dtempWall = bc->usrwrk[2] - (thts - 1);
+      const dfloat uTau = bc->usrwrk[3];
+      const dfloat thetaTau = bc->usrwrk[4];
+      const dfloat dtemp = bc->sScalar - (thts - 1);
+
+      bc->fluxScalar = 0;
+      if (fabs(dtempWall) > 0) {
+        bc->fluxScalar = -dtemp / dtempWall * uTau * thetaTau;
+      }
+#endif
+    }
+  }
+}
+
+#include "abl.oudf"
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------
+// Monin-Obukhov
+static double psiM(double zeta)
+{
+  if (zeta >= 0) return -BETAM * zeta;
+  const double x = std::pow(1 - GAMMAM * zeta, 0.25);
+  return 2 * std::log(0.5 * (1 + x)) + std::log(0.5 * (1 + x * x)) - 2 * std::atan(x) + 0.5 * M_PI;
+}
+
+static double psiH(double zeta)
+{
+  if (zeta >= 0) return -BETAH * zeta;
+  const double y = std::sqrt(1 - GAMMAH * zeta);
+  return 2 * std::log(0.5 * (1 + y));
+}
+
+static double phiM(double zeta)
+{
+  if (zeta >= 0) return 1 + BETAM * zeta;
+  return std::pow(1 - GAMMAM * zeta, -0.25);
+}
+
+// The example's closed form for the stable, prescribed-temperature case (linear functions, no z0 terms).
+static void stableClosedForm(double uWall, double tempWall, double &uTau, double &thetaTau)
+{
+  const auto tol = 1e-8;
+  const auto brat = BETAH / BETAM;
+  const auto z1z0 = Z1 / Z0;
+  const auto UmN = KAPPA * uWall / log(z1z0);
+  const auto ThN = KAPPA * tempWall / log(z1z0);
+  const auto RiBulk = tempWall * ZWALL * GACC / uWall / uWall;
+  const auto RiCrit = RiBulk * BETAM * BETAM / BETAH;
+
+  uTau = 0;
+  thetaTau = 0;
+
+  if (uWall < tol || RiCrit >= 1) {
+    return;
+  }
+
+  if (fabs(brat - 1) < tol) {
+    uTau = UmN * (1 - BETAM * RiBulk);
+    thetaTau = ThN * (1 - BETAM * RiBulk);
+  } else {
+    const auto Det = 1 + 4 * RiBulk * (BETAH - BETAM);
+    nekrsCheck(Det < 0, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "stableClosedForm: Det < 0!");
+
+    const auto utau1 = (0.5 * (2 * brat - 1) * UmN / (brat - 1)) * (1 - std::sqrt(Det) / (2 * brat - 1));
+    auto thetau1 = 0.0;
+    if (RiBulk > tol) {
+      const auto scale = 1 / BETAM / KAPPA / GACC / ZWALL;
+      thetau1 = scale * utau1 * (KAPPA * uWall - utau1 * log(z1z0));
+    }
+    if (utau1 >= 0 && thetau1 >= 0) {
+      uTau = utau1;
+      thetaTau = thetau1;
+    }
+  }
+}
+
+// u_tau, theta_tau (nondim; theta_tau > 0 stable) from the wind speed uWall at z1 and either the
+// temperature difference dTemp = temp(z1) - temp_surface (cooling mode) or the surface flux qs.
+static void wallModel(double uWall, double dTemp, double &uTau, double &thetaTau)
+{
+  const bool flux = (SURFACE_MODE == "flux");
+  if (!flux && dTemp >= 0) {
+    stableClosedForm(uWall, dTemp, uTau, thetaTau);
+    return;
+  }
+  const double lnz = std::log(Z1 / Z0);
+  uTau = KAPPA * uWall / lnz;
+  thetaTau = flux ? -QSN / std::max(uTau, 1e-12) : KAPPA * dTemp / lnz;
+  for (int it = 0; it < 100; it++) {
+    const double invL = (uTau > 0) ? KAPPA * GACC * thetaTau / (uTau * uTau) : 0;
+    double zeta = ZWALL * invL;
+    zeta = std::max(-50.0, std::min(zeta, 10.0));
+    const double uNew = KAPPA * uWall / std::max(lnz - psiM(zeta), 1e-3);
+    const double tNew = flux ? -QSN / std::max(uNew, 1e-12) : KAPPA * dTemp / std::max(lnz - psiH(zeta), 1e-3);
+    const bool done = std::abs(uNew - uTau) < 1e-10 * (1 + uTau) && std::abs(tNew - thetaTau) < 1e-10 * (1 + std::abs(thetaTau));
+    uTau = 0.5 * (uTau + uNew);
+    thetaTau = 0.5 * (thetaTau + tNew);
+    if (done) break;
+  }
+}
+
+static double thetaInit(double zDim)
+{
+  if (THETA_Z.empty()) return TREF;
+  if (zDim <= THETA_Z.front()) return THETA_V.front();
+  if (zDim >= THETA_Z.back()) return THETA_V.back();
+  for (size_t i = 1; i < THETA_Z.size(); i++) {
+    if (zDim <= THETA_Z[i]) {
+      const double f = (zDim - THETA_Z[i - 1]) / (THETA_Z[i] - THETA_Z[i - 1]);
+      return THETA_V[i - 1] + f * (THETA_V[i] - THETA_V[i - 1]);
+    }
+  }
+  return THETA_V.back();
+}
+
+static std::vector<double> parseList(const std::string &s)
+{
+  std::vector<double> v;
+  std::stringstream ss(s);
+  double x;
+  while (ss >> x) v.push_back(x);
+  return v;
+}
+
+// ---------------------------------------------------------------------------------------------------
+auto planarAverage()
+{
+  auto mesh = nrs->meshV;
+  poolDeviceMemory<dfloat> o_work(6 * nrs->fieldOffset);
+
+  auto o_ux = nrs->scalar->o_U.slice(0 * nrs->fieldOffset, nrs->fieldOffset);
+  o_work.copyFrom(o_ux, nrs->fieldOffset, 0 * nrs->fieldOffset);
+
+  auto o_uz = nrs->scalar->o_U.slice(2 * nrs->fieldOffset, nrs->fieldOffset);
+  o_work.copyFrom(o_uz, nrs->fieldOffset, 1 * nrs->fieldOffset);
+
+  auto o_temp = nrs->scalar->o_S.slice(0 * nrs->fieldOffset, nrs->fieldOffset);
+  o_work.copyFrom(o_temp, nrs->fieldOffset, 2 * nrs->fieldOffset);
+
+  auto o_ddyAvg = o_work.slice(3 * nrs->fieldOffset, 3 * nrs->fieldOffset);
+  vecGradY(mesh->Nelements, mesh->o_vgeo, mesh->o_D, nrs->fieldOffset, mesh->o_invAJw, o_work, o_ddyAvg);
+  nrs->qqt->startFinish("+", o_ddyAvg, nrs->fieldOffset);
+
+  planarAvg(mesh, "xz", NUMBER_ELEMENTS_X, NUMBER_ELEMENTS_Y, NUMBER_ELEMENTS_Z, 6, nrs->fieldOffset, o_work);
+
+  return o_work;
+}
+
+void userSource(double time)
+{
+  auto mesh = nrs->meshV;
+  ablForcing(mesh->Nlocal, nrs->fieldOffset, nrs->meshV->o_y, nrs->scalar->o_S, nrs->scalar->o_U, o_divTau, nrs->fluid->o_EXT);
+
+  if (CLOSURE == "mfev") {
+    auto o_divTauY = o_divTau.slice(2 * nrs->fieldOffset, nrs->fieldOffset);
+    platform->linAlg->axpby(mesh->Nlocal, -1.0, o_divTauY, 1.0, nrs->scalar->o_EXT, 0, 0);
+  }
+}
+
+void userProperties(double time)
+{
+  auto mesh = nrs->meshV;
+  dfloat mueLam, condLam;
+  platform->options.getArgs("FLUID VISCOSITY", mueLam);
+  platform->options.getArgs("SCALAR00 DIFFUSIVITY", condLam);
+  auto o_S = nrs->strainRate();
+  smagorinsky(mesh->Nlocal,
+              nrs->fluid->fieldOffset,
+              mueLam,
+              condLam,
+              static_cast<dfloat>(1.0 / PRT),
+              o_S,
+              o_lam2,
+              nrs->fluid->o_diffusionCoeff(),
+              nrs->scalar->o_diffusionCoeff("temperature"));
+}
+
+void writeProfiles(double time, int tstep)
+{
+  const std::string fname = "profiles.dat";
+  auto mesh = nrs->meshV;
+
+  auto o_data = [&]() {
+    const auto Nfields = 9;
+    poolDeviceMemory<dfloat> o_work(Nfields * nrs->fieldOffset);
+
+    size_t workOffset = 0;
+    o_work.copyFrom(avg->o_data(), 3 * nrs->fieldOffset, workOffset);
+    workOffset += 3 * nrs->fieldOffset;
+
+    auto o_gradY = o_work.slice(workOffset, 3 * nrs->fieldOffset);
+    workOffset += 3 * nrs->fieldOffset;
+    vecGradY(mesh->Nelements, mesh->o_vgeo, mesh->o_D, nrs->fieldOffset, mesh->o_invAJw, avg->o_data(), o_gradY);
+
+    o_work.copyFrom(avg->o_data() + 3 * nrs->fieldOffset, 3 * nrs->fieldOffset, workOffset);
+
+    planarAvg(mesh, "xz", NUMBER_ELEMENTS_X, NUMBER_ELEMENTS_Y, NUMBER_ELEMENTS_Z, Nfields, nrs->fieldOffset, o_work);
+    return o_work;
+  }();
+
+  const auto Nfields = o_data.size() / nrs->fieldOffset;
+
+  static std::vector<dfloat> xp, yp, zp;
+  static pointInterpolation_t *interpolator = nullptr;
+  if (!interpolator) {
+    const auto np = (platform->comm.mpiRank() == 0) ? NUMBER_ELEMENTS_Y * mesh->N : 0;
+    xp.resize(np);
+    yp.resize(np);
+    zp.resize(np);
+    const auto yMin = platform->linAlg->min(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+    const auto yMax = platform->linAlg->max(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+    for (int i = 0; i < np; i++) {
+      xp[i] = 0;
+      yp[i] = static_cast<dfloat>(i) / (np - 1) * (yMax - yMin);
+      zp[i] = 0;
+    }
+    interpolator = new pointInterpolation_t(mesh, platform->comm.mpiComm());
+    interpolator->setPoints(xp, yp, zp);
+    interpolator->find(pointInterpolation_t::VerbosityLevel::Detailed);
+    if (platform->comm.mpiRank() == 0) {
+      std::ofstream f(fname, std::ios::app);
+      f << R"(#  time  y  <u>  <w>  <T>  <dudy>  <dwdy>  <dTdy>  <u'T'>  <w'T'>  <w'w'T'>)" << std::endl;
+    }
+  }
+
+  poolDeviceMemory<dfloat> o_fields1D(Nfields * yp.size());
+  interpolator->eval(Nfields, nrs->fieldOffset, o_data, yp.size(), o_fields1D);
+
+  if (platform->comm.mpiRank() == 0) {
+    std::vector<dfloat> f1(o_fields1D.size());
+    o_fields1D.copyTo(f1);
+    const auto off = o_fields1D.size() / Nfields;
+    const auto sep = "  ";
+    std::ofstream f(fname, std::ios::app);
+    for (int i = 0; i < off; i++) {
+      f << std::scientific << time << sep << yp[i] << sep;
+      for (int k = 0; k < 6; k++) f << f1[i + k * off] << sep;
+      f << f1[i + 6 * off] - f1[i + 0 * off] * f1[i + 2 * off] << sep;
+      f << f1[i + 7 * off] - f1[i + 1 * off] * f1[i + 2 * off] << sep;
+      f << f1[i + 8 * off] - f1[i + 1 * off] * f1[i + 1 * off] * f1[i + 2 * off] << sep << std::endl;
+    }
+  }
+}
+
+void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
+{
+  setupAide &options = platform->options;
+  dfloat cond;
+  options.getArgs("SCALAR00 DIFFUSIVITY", cond);
+  const dfloat g = 9.81;
+
+  GACC = LREF * g / (UREF * UREF);
+  T0S = TS0 / TREF;
+  tREF = LREF / UREF;
+  SCOOLRATE = SCR * tREF / TREF / 3600;
+  ZWALL = Z1 / LREF;
+  QSN = QS / (UREF * TREF);
+
+  kernelInfo.define("p_fcor") = 2 * OMEGA * LREF / UREF * sin(LAT * M_PI / 180);
+  kernelInfo.define("p_bcor") = CORIOLIS_HORIZONTAL ? 2 * OMEGA * LREF / UREF * cos(LAT * M_PI / 180) : 0.0;
+  kernelInfo.define("p_gacc") = GACC;
+  kernelInfo.define("p_cond") = cond;
+  kernelInfo.define("p_TsGrad") = THETA_TOP_GRAD * LREF / TREF;
+  kernelInfo.define("p_YLEN") = YLEN;
+  kernelInfo.define("p_UgX") = UGX / UREF;
+  kernelInfo.define("p_UgZ") = UGZ / UREF;
+  kernelInfo.define("p_surfaceFlux") = (SURFACE_MODE == "flux") ? 1 : 0;
+  kernelInfo.define("p_qs") = QSN;
+  kernelInfo.define("p_spongeMode") = (SPONGE == "exp") ? 1 : (SPONGE == "rayleigh") ? 2 : 0;
+  kernelInfo.define("p_spongeCoef") = YLEN;
+  kernelInfo.define("p_spongeStart") = SPONGE_START / LREF;
+  kernelInfo.define("p_spongeRate") = SPONGE_RATE * tREF;
+}
+
+void UDF_Setup0(MPI_Comm comm, setupAide &options)
+{
+  auto par = platform->par;
+  auto get = [&](const char *key, auto &v) { par->extract("casedata", key, v); };
+  get("lref", LREF);
+  get("uref", UREF);
+  get("theta_ref", TREF);
+  get("xlen", XLEN);
+  get("ylen", YLEN);
+  get("zlen", ZLEN);
+  get("number_elements_x", NUMBER_ELEMENTS_X);
+  get("number_elements_y", NUMBER_ELEMENTS_Y);
+  get("number_elements_z", NUMBER_ELEMENTS_Z);
+  get("ug_x", UGX);
+  get("ug_z", UGZ);
+  get("latitude", LAT);
+  get("omega", OMEGA);
+  get("coriolis_horizontal", CORIOLIS_HORIZONTAL);
+  std::string s;
+  if (par->extract("casedata", "theta_heights", s)) THETA_Z = parseList(s);
+  if (par->extract("casedata", "theta_values", s)) THETA_V = parseList(s);
+  nekrsCheck(THETA_Z.size() != THETA_V.size(), MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "theta_heights and theta_values differ in length");
+  get("theta_top_gradient", THETA_TOP_GRAD);
+  get("theta_perturb", THETA_PERT);
+  get("theta_perturb_height", THETA_PERT_H);
+  get("theta_perturb_kx", THETA_PERT_KX);
+  get("theta_perturb_kz", THETA_PERT_KZ);
+  get("surface_mode", SURFACE_MODE);
+  get("surface_theta", TS0);
+  get("surface_cooling_rate", SCR);
+  get("surface_heat_flux", QS);
+  get("z0", Z0);
+  get("z1", Z1);
+  get("kappa", KAPPA);
+  get("beta_m", BETAM);
+  get("beta_h", BETAH);
+  get("gamma_m", GAMMAM);
+  get("gamma_h", GAMMAH);
+  get("closure", CLOSURE);
+  get("cs", CS);
+  get("prandtl_turb", PRT);
+  get("sponge", SPONGE);
+  get("sponge_start", SPONGE_START);
+  get("sponge_rate", SPONGE_RATE);
+  get("start_time_statistics", startTimeStatistics);
+  nekrsCheck(SURFACE_MODE != "cooling" && SURFACE_MODE != "flux", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "surface_mode: cooling | flux");
+  nekrsCheck(CLOSURE != "mfev" && CLOSURE != "smagorinsky" && CLOSURE != "none", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "closure: mfev | smagorinsky | none");
+  if (TS0 == 0) TS0 = THETA_V.empty() ? TREF : THETA_V.front();
+
+  // lengths in units of lref, times in lref/uref
+  XLEN /= LREF;
+  YLEN /= LREF;
+  ZLEN /= LREF;
+  startTimeStatistics *= UREF / LREF;
+}
+
+void UDF_Setup()
+{
+  auto mesh = nrs->meshV;
+
+  o_divTau.resize(3 * nrs->fieldOffset);
+  platform->linAlg->fill(o_divTau.size(), 0.0, o_divTau);
+  platform->app->bc->o_usrwrk.resize(5);
+  nrs->userSource = &userSource;
+
+  platform->options.setArgs("VERBOSE SOLVER INFO", "TRUE");
+  platform->options.setArgs("RUNTIME STATISTICS FREQUENCY", "5000");
+
+  platform->options.getArgs("MAX DT", maxDt0);
+  if (maxDt0 > 0) {
+    const double maxDt = 0.25 * maxDt0;
+    if (platform->comm.mpiRank() == 0) printf("\nreseting MAX DT = %g\n", maxDt);
+    platform->options.setArgs("MAX DT", to_string_f(maxDt));
+  }
+
+  {
+    std::vector<tavg::field> tavgFields;
+    deviceMemory<dfloat> o_u(nrs->scalar->o_U.slice(0 * nrs->fieldOffset, nrs->fieldOffset));
+    deviceMemory<dfloat> o_w(nrs->scalar->o_U.slice(2 * nrs->fieldOffset, nrs->fieldOffset));
+    deviceMemory<dfloat> o_temp(nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[0], nrs->scalar->fieldOffset()));
+    tavgFields.push_back({"ux", std::vector{o_u}});
+    tavgFields.push_back({"uz", std::vector{o_w}});
+    tavgFields.push_back({"T", std::vector{o_temp}});
+    tavgFields.push_back({"uxux", std::vector{o_u, o_u}});
+    tavgFields.push_back({"uzuz", std::vector{o_w, o_w}});
+    tavgFields.push_back({"uzuzT", std::vector{o_w, o_w, o_temp}});
+    avg = std::make_unique<tavg>(nrs->fluid->fieldOffset, tavgFields);
+  }
+
+  if (platform->options.getArgs("RESTART FILE NAME").empty()) {
+    platform->linAlg->rescale(0.0, XLEN, mesh->o_x, platform->comm.mpiComm());
+    platform->linAlg->rescale(0.0, YLEN, mesh->o_y, platform->comm.mpiComm());
+    platform->linAlg->rescale(0.0, ZLEN, mesh->o_z, platform->comm.mpiComm());
+
+    auto [x, y, z] = mesh->xyzHost();
+    std::vector<dfloat> U(mesh->dim * nrs->fieldOffset, 0.0);
+    std::vector<dfloat> T(mesh->Nlocal);
+    for (int n = 0; n < mesh->Nlocal; n++) {
+      const double zDim = y[n] * LREF;
+      double temp = thetaInit(zDim) / TREF - 1;
+      if (zDim <= THETA_PERT_H && THETA_PERT != 0) {
+        const auto alpha = THETA_PERT_KX * 2 * M_PI / XLEN;
+        const auto beta = THETA_PERT_KZ * 2 * M_PI / ZLEN;
+        temp += THETA_PERT / TREF * sin(alpha * x[n]) * sin(beta * z[n]);
+      }
+      U[n + 0 * nrs->fieldOffset] = UGX / UREF;
+      U[n + 2 * nrs->fieldOffset] = UGZ / UREF;
+      T[n] = temp;
+    }
+    nrs->scalar->o_U.copyFrom(U.data(), U.size());
+    nrs->scalar->o_S.copyFrom(T.data(), T.size());
+  }
+
+  if (CLOSURE == "smagorinsky") {
+    // lambda^2 = 1 / ((Cs Delta)^-2 + (kappa (y + z0))^-2), Delta = (element volume)^(1/3) / N
+    auto [x, y, z] = mesh->xyzHost();
+    std::vector<dfloat> lam2(nrs->fieldOffset, 0.0);
+    for (dlong e = 0; e < mesh->Nelements; e++) {
+      double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+      for (int i = 0; i < mesh->Np; i++) {
+        const auto n = e * mesh->Np + i;
+        const double p[3] = {x[n], y[n], z[n]};
+        for (int d = 0; d < 3; d++) {
+          lo[d] = std::min(lo[d], p[d]);
+          hi[d] = std::max(hi[d], p[d]);
+        }
+      }
+      const double delta = std::cbrt((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])) / mesh->N;
+      for (int i = 0; i < mesh->Np; i++) {
+        const auto n = e * mesh->Np + i;
+        const double a = CS * delta, b = KAPPA * (y[n] + Z0 / LREF);
+        lam2[n] = 1.0 / (1.0 / (a * a) + 1.0 / (b * b));
+      }
+    }
+    o_lam2.resize(nrs->fieldOffset);
+    o_lam2.copyFrom(lam2);
+    nrs->userProperties = &userProperties;
+  }
+
+  if (platform->comm.mpiRank() == 0) {
+    printf("ABL: closure %s, surface %s, sponge %s, f %g 1/s, Ug (%g, %g) m/s, z0 %g m, z1 %g m\n",
+           CLOSURE.c_str(), SURFACE_MODE.c_str(), SPONGE.c_str(), 2 * OMEGA * sin(LAT * M_PI / 180), UGX, UGZ, Z0, Z1);
+  }
+}
+
+void UDF_ExecuteStep(double time, int tstep)
+{
+  {
+    static auto firstTime = true;
+    if (maxDt0 > 0 && time > 100 && firstTime) {
+      if (platform->comm.mpiRank() == 0) printf("restore original MAX DT = %g\n", maxDt0);
+      platform->options.setArgs("MAX DT", to_string_f(maxDt0));
+      firstTime = false;
+    }
+  }
+
+  auto mesh = nrs->meshV;
+
+  if (nrs->timeStepConverged && time >= startTimeStatistics) avg->run(time);
+
+  auto o_avg = planarAverage();
+
+  auto avgUWallValues = [&]() {
+    std::vector<int> bIdWall{2};
+    static deviceMemory<int> o_bid;
+    if (!o_bid.isInitialized()) {
+      o_bid.resize(1);
+      o_bid.copyFrom(bIdWall);
+    }
+    static dfloat surArea = -1;
+    if (surArea < 0) {
+      poolDeviceMemory<dfloat> o_one(mesh->Nlocal);
+      platform->linAlg->fill(o_one.size(), 1.0, o_one);
+      surArea = mesh->surfaceAreaMultiplyIntegrate(o_bid, o_one);
+    }
+    std::vector<dfloat> v(mesh->dim);
+    for (int i = 0; i < mesh->dim; i++) {
+      auto o_u = o_avg.slice(i * nrs->fieldOffset, mesh->Nlocal);
+      v[i] = mesh->surfaceAreaMultiplyIntegrate(o_bid, o_u) / surArea;
+    }
+    return v;
+  }();
+
+  enum wall { thts = 0, magU = 1, temp = 2, uTau = 3, thetaTau = 4 };
+  std::vector<dfloat> wallData(platform->app->bc->o_usrwrk.size());
+  double uT = 0, thT = 0;
+  {
+    wallData[wall::thts] = T0S + SCOOLRATE * time;
+    wallData[wall::magU] = std::sqrt(avgUWallValues[0] * avgUWallValues[0] + avgUWallValues[1] * avgUWallValues[1]);
+    wallData[wall::temp] = avgUWallValues[2];
+    const double dT = wallData[wall::temp] - (wallData[wall::thts] - 1.);
+    wallModel(wallData[wall::magU], dT, uT, thT);
+    wallData[wall::uTau] = uT;
+    wallData[wall::thetaTau] = thT;
+  }
+  platform->app->bc->o_usrwrk.copyFrom(wallData);
+
+  const double rLength = (uT > 0) ? KAPPA * GACC * thT / (uT * uT) : 1e5;
+
+  if (CLOSURE == "mfev") {
+    const double zeta = std::max(-50.0, std::min(ZWALL * rLength, 1e3));
+    const double factru = phiM(zeta) / KAPPA / ZWALL;
+    const double scale = 1. / (factru * factru);
+
+    auto o_ddyAvg = o_avg.slice(3 * nrs->fieldOffset, 3 * nrs->fieldOffset);
+    poolDeviceMemory<dfloat> o_visMF(nrs->fieldOffset);
+    visMF(mesh->Nlocal, nrs->fieldOffset, static_cast<dfloat>(scale), o_ddyAvg, o_visMF);
+    divStress(mesh->Nelements, nrs->fieldOffset, mesh->o_invAJw, mesh->o_vgeo, mesh->o_D, o_visMF, o_ddyAvg, o_divTau);
+    nrs->qqt->startFinish("+", o_divTau, nrs->fieldOffset);
+  }
+  o_avg.clear();
+
+  if (platform->comm.mpiRank() == 0) {
+    if (tstep % 20 == 0) {
+      // the example's diagnostic (nondimensional) ...
+      FILE *fw = fopen("wall.dat", "a");
+      if (fw) {
+        fprintf(fw, "%d %.8e %.8e %.8e %.8e %.8e %.8e\n", tstep, time, wallData[wall::magU], wallData[wall::temp], uT, thT, rLength);
+        fclose(fw);
+      }
+      // ... and the dimensional one: time [s], u* [m/s], theta* [K], w'theta'_s [K m/s], L [m]
+      FILE *fd = fopen("abl_wall.dat", "a");
+      if (fd) {
+        const double L = (std::abs(rLength) > 1e-12) ? LREF / rLength : 1e30;
+        fprintf(fd, "%d %.6e %.6e %.6e %.6e %.6e\n", tstep, time * tREF, uT * UREF, thT * TREF, -uT * thT * UREF * TREF, L);
+        fclose(fd);
+      }
+    }
+    if (nrs->checkpointStep) {
+      printf("uAvgWall: %g  wAvgWall: %g  magUWall: %g  tempAvgWall: %g\nuTau: %g  thetaTau: %g  rLength: %g\n",
+             avgUWallValues[0], avgUWallValues[1], wallData[wall::magU], avgUWallValues[2], uT, thT, rLength);
+    }
+  }
+
+  if (nrs->lastStep) writeProfiles(time, tstep);
+}

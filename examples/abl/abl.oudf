@@ -1,0 +1,274 @@
+// Momentum sources (nondimensional; y is the vertical): Coriolis with the geostrophic wind (Ug, Wg)
+// in place of the large-scale pressure gradient, the horizontal-rotation terms (p_bcor, if not
+// switched off), Boussinesq buoyancy on temp = theta/theta_ref - 1, a sponge relaxing the velocity to
+// the geostrophic wind near the top, minus the divergence of the mean-field (MFEV) stress.
+@kernel void ablForcing(const dlong Ntotal,
+                        const dlong offset,
+                        @ restrict const dfloat *Y,
+                        @ restrict const dfloat *S,
+                        @ restrict const dfloat *U,
+                        @ restrict const dfloat *divTAU,
+                        @ restrict dfloat *OUT)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal) {
+      const dfloat y = Y[n];
+      const dfloat temp = S[n];
+      const dfloat u = U[n + 0 * offset];
+      const dfloat v = U[n + 1 * offset];
+      const dfloat w = U[n + 2 * offset];
+
+      dfloat fac = 0;
+#if p_spongeMode == 1
+      fac = exp(-p_spongeCoef * (p_YLEN - y));
+#elif p_spongeMode == 2
+      if (y > p_spongeStart) {
+        const dfloat s = sin(1.5707963267948966 * (y - p_spongeStart) / (p_YLEN - p_spongeStart));
+        fac = p_spongeRate * s * s;
+      }
+#endif
+
+      OUT[n + 0 * offset] = p_fcor * (w - p_UgZ) + (p_UgX - u) * fac - divTAU[n + 0 * offset];
+      OUT[n + 1 * offset] = p_bcor * w + temp * p_gacc;
+      OUT[n + 2 * offset] = -p_fcor * (u - p_UgX) - p_bcor * v + (p_UgZ - w) * fac - divTAU[n + 1 * offset];
+    }
+  }
+}
+
+// Smagorinsky: mu = mu_lam + lambda^2 |S|, |S| = sqrt(2 S_ij S_ij); k = k_lam + mu_t / Pr_t.
+// SO holds S_11, S_12, S_13, S_22, S_23, S_33 (nrs->strainRate()).
+@kernel void smagorinsky(const dlong Ntotal,
+                         const dlong offset,
+                         const dfloat mueLam,
+                         const dfloat condLam,
+                         const dfloat invPrt,
+                         @ restrict const dfloat *SO,
+                         @ restrict const dfloat *LAM2,
+                         @ restrict dfloat *MUE,
+                         @ restrict dfloat *COND)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal) {
+      const dfloat s11 = SO[n + 0 * offset];
+      const dfloat s12 = SO[n + 1 * offset];
+      const dfloat s13 = SO[n + 2 * offset];
+      const dfloat s22 = SO[n + 3 * offset];
+      const dfloat s23 = SO[n + 4 * offset];
+      const dfloat s33 = SO[n + 5 * offset];
+      const dfloat magS = sqrt(2 * (s11 * s11 + s22 * s22 + s33 * s33) + 4 * (s12 * s12 + s13 * s13 + s23 * s23));
+      const dfloat mut = LAM2[n] * magS;
+      MUE[n] = mueLam + mut;
+      COND[n] = condLam + mut * invPrt;
+    }
+  }
+}
+
+@kernel void visMF(const dlong Ntotal,
+                   const dlong offset,
+                   const dfloat scale,
+                   @ restrict const dfloat *DDYAVG,
+                   @ restrict dfloat *OUT)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal) {
+      const dfloat dudy = DDYAVG[n + 0 * offset];
+      const dfloat dwdy = DDYAVG[n + 1 * offset];
+      OUT[n + 0 * offset] = scale * sqrt(dudy * dudy + dwdy * dwdy);
+    }
+  }
+}
+
+@kernel void divStress(const dlong Nelements,
+                       const dlong offset,
+                       @ restrict const dfloat *invAJw,
+                       @ restrict const dfloat *vgeo,
+                       @ restrict const dfloat *D,
+                       @ restrict const dfloat *VISMF,
+                       @ restrict const dfloat *AVG,
+                       @ restrict dfloat *TAU)
+{
+  for (dlong e = 0; e < Nelements; ++e; @outer(0)) {
+    @shared dfloat s_U[3][p_Nq][p_Nq];
+    @shared dfloat s_V[3][p_Nq][p_Nq];
+    @shared dfloat s_W[3][p_Nq][p_Nq];
+
+    @shared dfloat s_D[p_Nq][p_Nq];
+    @exclusive dfloat r_div[3][p_Nq];
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+        const int id = i + j * p_Nq;
+        s_D[j][i] = D[id];
+      }
+    }
+    @barrier();
+
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+#pragma unroll p_Nq
+        for (int k = 0; k < p_Nq; ++k) {
+          r_div[0][k] = 0.;
+          r_div[1][k] = 0.;
+          r_div[2][k] = 0.;
+        }
+      }
+    }
+    @barrier();
+
+#pragma unroll p_Nq
+    for (int k = 0; k < p_Nq; ++k) {
+      for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+        for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+          const dlong id = e * p_Np + k * p_Nq * p_Nq + j * p_Nq + i;
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nq * p_Nq + j * p_Nq + i;
+
+          const dfloat drdy = vgeo[gid + p_RYID * p_Np];
+          const dfloat dsdy = vgeo[gid + p_SYID * p_Np];
+          const dfloat dtdy = vgeo[gid + p_TYID * p_Np];
+          const dfloat JW = vgeo[gid + p_JWID * p_Np];
+
+          const dfloat vis = VISMF[id];
+
+          s_U[0][j][i] = JW * drdy * AVG[id + 0 * offset] * vis;
+          s_V[0][j][i] = JW * dsdy * AVG[id + 0 * offset] * vis;
+          s_W[0][j][i] = JW * dtdy * AVG[id + 0 * offset] * vis;
+
+          s_U[1][j][i] = JW * drdy * AVG[id + 1 * offset] * vis;
+          s_V[1][j][i] = JW * dsdy * AVG[id + 1 * offset] * vis;
+          s_W[1][j][i] = JW * dtdy * AVG[id + 1 * offset] * vis;
+
+          s_U[2][j][i] = JW * drdy * AVG[id + 2 * offset] * vis;
+          s_V[2][j][i] = JW * dsdy * AVG[id + 2 * offset] * vis;
+          s_W[2][j][i] = JW * dtdy * AVG[id + 2 * offset] * vis;
+        }
+      }
+      @barrier();
+
+      for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+        for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+#pragma unroll p_Nq
+          for (int n = 0; n < p_Nq; n++) {
+            const dfloat Dr = s_D[n][i];
+            const dfloat Ds = s_D[n][j];
+            const dfloat Dt = s_D[k][n];
+
+            r_div[0][k] += Dr * s_U[0][j][n];
+            r_div[0][k] += Ds * s_V[0][n][i];
+            r_div[0][n] += Dt * s_W[0][j][i];
+
+            r_div[1][k] += Dr * s_U[1][j][n];
+            r_div[1][k] += Ds * s_V[1][n][i];
+            r_div[1][n] += Dt * s_W[1][j][i];
+
+            r_div[2][k] += Dr * s_U[2][j][n];
+            r_div[2][k] += Ds * s_V[2][n][i];
+            r_div[2][n] += Dt * s_W[2][j][i];
+          }
+        }
+      }
+      @barrier();
+    } // k loop
+
+    // write out
+    for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+      for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+#pragma unroll p_Nq
+        for (int k = 0; k < p_Nq; ++k) {
+          const dlong id = e * p_Np + k * p_Nq * p_Nq + j * p_Nq + i;
+          const dfloat invlmm = invAJw[id];
+          TAU[id + 0 * offset] = r_div[0][k] * invlmm;
+          TAU[id + 1 * offset] = r_div[1][k] * invlmm;
+          TAU[id + 2 * offset] = r_div[2][k] * invlmm;
+        }
+      }
+    }
+  }
+}
+
+@kernel void vecGradY(const dlong Nelements,
+                      @ restrict const dfloat *vgeo,
+                      @ restrict const dfloat *D,
+                      const dlong offset,
+                      @ restrict const dfloat *invAJw,
+                      @ restrict const dfloat *P,
+                      @ restrict dfloat *gradP)
+{
+  for (dlong e = 0; e < Nelements; e++; @outer(0)) {
+    @shared dfloat s_P1[p_Nq][p_Nq];
+    @shared dfloat s_P2[p_Nq][p_Nq];
+    @shared dfloat s_P3[p_Nq][p_Nq];
+
+    @exclusive dfloat s_P1loc[p_Nq];
+    @exclusive dfloat s_P2loc[p_Nq];
+    @exclusive dfloat s_P3loc[p_Nq];
+
+    @shared dfloat s_D[p_Nq][p_Nq];
+
+#pragma unroll p_Nq
+    for (int k = 0; k < p_Nq; ++k) {
+      for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+        for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+          const dlong id = e * p_Np + k * p_Nq * p_Nq + j * p_Nq + i;
+
+          s_P1[j][i] = P[id + 0 * offset];
+          s_P2[j][i] = P[id + 1 * offset];
+          s_P3[j][i] = P[id + 2 * offset];
+
+          if (k == 0) {
+            s_D[j][i] = D[j * p_Nq + i];
+          }
+          if (k == 0) {
+#pragma unroll p_Nq
+            for (int l = 0; l < p_Nq; ++l) {
+              const dlong other_id = e * p_Np + l * p_Nq * p_Nq + j * p_Nq + i;
+              s_P1loc[l] = P[other_id + 0 * offset];
+              s_P2loc[l] = P[other_id + 1 * offset];
+              s_P3loc[l] = P[other_id + 2 * offset];
+            }
+          }
+        }
+      }
+
+      @barrier();
+      for (int j = 0; j < p_Nq; ++j; @inner(1)) {
+        for (int i = 0; i < p_Nq; ++i; @inner(0)) {
+          const dlong gid = e * p_Np * p_Nvgeo + k * p_Nq * p_Nq + j * p_Nq + i;
+          const dfloat drdy = vgeo[gid + p_RYID * p_Np];
+          const dfloat dsdy = vgeo[gid + p_SYID * p_Np];
+          const dfloat dtdy = vgeo[gid + p_TYID * p_Np];
+
+          // compute 'r' and 's' derivatives of (q_m) at node n
+          dfloat dp1dr = 0., dp1ds = 0., dp1dt = 0.;
+          dfloat dp2dr = 0., dp2ds = 0., dp2dt = 0.;
+          dfloat dp3dr = 0., dp3ds = 0., dp3dt = 0.;
+
+#pragma unroll p_Nq
+          for (int n = 0; n < p_Nq; ++n) {
+            const dfloat Dr = s_D[i][n];
+            const dfloat Ds = s_D[j][n];
+            const dfloat Dt = s_D[k][n];
+
+            dp1dr += Dr * s_P1[j][n];
+            dp1ds += Ds * s_P1[n][i];
+            dp1dt += Dt * s_P1loc[n];
+
+            dp2dr += Dr * s_P2[j][n];
+            dp2ds += Ds * s_P2[n][i];
+            dp2dt += Dt * s_P2loc[n];
+
+            dp3dr += Dr * s_P3[j][n];
+            dp3ds += Ds * s_P3[n][i];
+            dp3dt += Dt * s_P3loc[n];
+          }
+
+          const dlong id = e * p_Np + k * p_Nq * p_Nq + j * p_Nq + i;
+          const dfloat w = invAJw[id] * vgeo[gid + p_JWID * p_Np];
+          gradP[id + 0 * offset] = w * (drdy * dp1dr + dsdy * dp1ds + dtdy * dp1dt);
+          gradP[id + 1 * offset] = w * (drdy * dp2dr + dsdy * dp2ds + dtdy * dp2dt);
+          gradP[id + 2 * offset] = w * (drdy * dp3dr + dsdy * dp3ds + dtdy * dp3dt);
+        }
+      }
+      @barrier();
+    } // k-loop
+  }
+}
