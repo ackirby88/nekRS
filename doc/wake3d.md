@@ -44,6 +44,32 @@ counted within the group, so that the groups share the GPUs of a node.
 | `wall_boundaries`, `overset_boundaries` | by type | boundary ids; default: `zeroDirichlet`, and `int` |
 | `log_file` | `log.nekrs` | |
 
+### Donor only, and atmospheric boundary layers
+
+`receive: 0` (default 1): nekRS takes nothing back from WAKE3D. It registers no wall or outer nodes and
+applies no forcing; the case must have no interpolation boundaries.
+
+With `abl_theta_ref` (needs `receive: 0`, no `scalars`), a Boussinesq ABL (y up, temp = theta/theta_ref - 1)
+is sent as the variables of a compressible solver with z up and a stratified hydrostatic base state (dg4est's
+`initial_condition: 9`): (x, y, z) sent = nekRS' (x, z, y). The conversion is in `src/wake3d/ablState.hpp`.
+
+| key | meaning |
+|---|---|
+| `abl_theta_ref` | nekRS' theta_ref [K] |
+| `abl_uref`, `abl_lref` | nekRS' units [m/s], [m] |
+| `abl_grid_unit` | the receiver's length unit [m] (default `abl_lref`) |
+| `abl_latitude` | of the receiver's gravity [deg] |
+| `abl_gravity` | nekRS' g [m/s^2] (9.81) |
+| `abl_theta_heights`, `abl_theta_values` | the receiver's base profile (grid units, K) |
+| `abl_temperature` | nekRS' temp scalar (temperature) |
+
+nekRS' pressure holds the hydrostatic part of its buoyancy against theta_ref; it is removed, and only the
+rest, less its domain mean, is added to the base pressure. Before the first step of a fresh start it is taken
+as zero. Turbulent kinetic energy is not sent (no SGS model with k yet).
+
+Tests: `tests/wake3d/abl_state_test.cpp` (the conversion) and `tests/wake3d/abl_donor_test.cpp` (a GABLS1 case
+through the library).
+
 ## The case
 
 * nekRS works in units of the free stream: velocity 1, density 1, and the same unit of

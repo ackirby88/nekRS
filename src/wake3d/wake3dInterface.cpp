@@ -12,12 +12,17 @@
    - Scalars (input.nekrs: scalars), for instance k and tau, follow the five flow variables, in
      nekRS' units: both groups have to be nekRS then.
 
+   - receive: 0 makes nekRS a donor only: it takes nothing back and has no hole or receptor treatment.
+   - abl_theta_ref (with receive: 0) sends a Boussinesq atmospheric boundary layer in the variables of a
+     compressible solver with z up, see ablState.hpp.
+
    See doc/wake3d.md.
 */
 #include "nrs.hpp"
 #include "nekrs.hpp"
 #include "nekInterfaceAdapter.hpp"
 #include "inipp.hpp"
+#include "ablState.hpp"
 #include "elementMap.hpp"
 
 #include <dlfcn.h>
@@ -53,6 +58,10 @@ struct Settings {
                          // more accurate, but can be unstable)
   std::vector<int> wall, overset;
   std::vector<std::string> scalars; // to exchange
+  bool receive = true;              // take WAKE3D's values
+  bool abl = false;                 // send an ABL, see ablState.hpp
+  wake3d::AblState ablState;
+  std::string temperature = "temperature";
 };
 
 struct State {
@@ -71,6 +80,7 @@ struct State {
   bool movingMesh = false;
   bool matchPressure = false;
   double pressureShift = 0;
+  int temperatureId = -1; // abl: nekRS' index of temp
 
   double time = 0, dt = 0;
   int tstep = 0, substeps = 1;
@@ -269,6 +279,48 @@ Settings readSettings()
     }
   }
 
+  const auto receive = take("receive", "1");
+  if (receive != "0" && receive != "1") {
+    fail("input.nekrs: receive is 0 or 1");
+  }
+  in.receive = receive == "1";
+  if (kv.count("abl_theta_ref")) {
+    in.abl = true;
+    auto &a = in.ablState;
+    auto values = [&](const std::string &key) {
+      std::istringstream is(take(key, nullptr));
+      std::vector<double> v;
+      for (double d; is >> d;) {
+        v.push_back(d);
+      }
+      if (!is.eof()) {
+        fail("input.nekrs: " + key + ": expected numbers");
+      }
+      return v;
+    };
+    a.thetaRef = number("abl_theta_ref", nullptr);
+    a.uref = number("abl_uref", nullptr);
+    a.lref = number("abl_lref", nullptr);
+    a.gridUnit = kv.count("abl_grid_unit") ? number("abl_grid_unit", nullptr) : a.lref;
+    a.latitude = number("abl_latitude", nullptr);
+    a.gravityNek = number("abl_gravity", "9.81");
+    a.z = values("abl_theta_heights");
+    a.theta = values("abl_theta_values");
+    in.temperature = lowerCase(take("abl_temperature", "temperature"));
+    if (in.receive || !in.scalars.empty()) {
+      fail("input.nekrs: an ABL is sent only (receive: 0), without scalars");
+    }
+    bool ok = a.thetaRef > 0 && a.uref > 0 && a.lref > 0 && a.gridUnit > 0 && a.z.size() == a.theta.size() &&
+              !a.z.empty();
+    for (size_t i = 0; ok && i < a.z.size(); i++) {
+      ok = a.theta[i] > 0 && (i == 0 || a.z[i] > a.z[i - 1]);
+    }
+    if (!ok) {
+      fail("input.nekrs: abl_theta_ref, abl_uref, abl_lref, abl_grid_unit and theta must be positive, "
+           "abl_theta_heights increasing and as long as abl_theta_values");
+    }
+  }
+
   if (!kv.empty()) {
     fail("input.nekrs: unknown key " + kv.begin()->first);
   }
@@ -337,13 +389,22 @@ void fromConservative(const double *q, double *u, double &p)
 int cornerNode(int c)
 {
   const int n = S.mesh->N, Nq = S.mesh->Nq;
-  const int i = (c % 4 == 1 || c % 4 == 2) ? n : 0, j = (c % 4 >= 2) ? n : 0, k = (c >= 4) ? n : 0;
+  const int i = (c % 4 == 1 || c % 4 == 2) ? n : 0, j = (c % 4 >= 2) ? n : 0, k = ((c >= 4) != S.in.abl) ? n : 0; // (abl: fetchGeometry mirrors)
   return i + Nq * (j + Nq * k);
 }
 
 void fetchGeometry()
 {
   std::tie(S.x, S.y, S.z) = S.mesh->xyzHost();
+  if (S.in.abl) { // y up to z up, lref to the receiver's grid unit
+    const double scale = S.in.ablState.lref / S.in.ablState.gridUnit;
+    S.y.swap(S.z);
+    for (auto *c : {&S.x, &S.y, &S.z}) {
+      for (auto &v : *c) {
+        v *= scale;
+      }
+    }
+  }
   S.Jw.resize(S.mesh->Nlocal);
   S.mesh->o_Jw.copyTo(S.Jw.data(), S.mesh->Nlocal);
   S.map.setGeometry(S.mesh->Nelements, S.x.data(), S.y.data(), S.z.data());
@@ -488,6 +549,11 @@ void buildMesh()
     printf("wake3d: %lld wall faces, %lld overset faces\n", faces[0], faces[1]);
   }
 
+  if (!S.in.receive) { // no wall or outer nodes: a donor cuts no holes and asks for nothing
+    S.wallNodes.clear();
+    S.outerNodes.clear();
+  }
+
   S.map = wake3d::ElementMap(mesh->Nq, mesh->gllz);
   fetchGeometry();
 }
@@ -495,6 +561,34 @@ void buildMesh()
 // ---------------------------------------------------------------------------
 // solution
 // ---------------------------------------------------------------------------
+
+/** The ABL's part of send(): S.u and S.p are on the host */
+void sendAbl()
+{
+  const auto &a = S.in.ablState;
+  const size_t N = S.mesh->Nlocal;
+  std::vector<double> temp(N), B(N);
+  auto &scalar = S.nrs->scalar;
+  scalar->o_S.copyTo(temp.data(), N, scalar->fieldOffsetScan[S.temperatureId]);
+
+  // mean of p - B over the domain; before the first step of a fresh start nekRS has no pressure: pd = 0
+  double sum[2] = {0, 0}, pMax = 0;
+  for (size_t n = 0; n < N; n++) {
+    B[n] = a.boussinesq(S.z[n]);
+    sum[0] += S.Jw[n] * (S.p[n] - B[n]);
+    sum[1] += S.Jw[n];
+    pMax = std::max(pMax, std::fabs(S.p[n]));
+  }
+  MPI_Allreduce(MPI_IN_PLACE, sum, 2, MPI_DOUBLE, MPI_SUM, S.comm);
+  MPI_Allreduce(MPI_IN_PLACE, &pMax, 1, MPI_DOUBLE, MPI_MAX, S.comm);
+  const double mean = sum[0] / sum[1];
+
+  for (size_t n = 0; n < N; n++) {
+    const double u[3] = {S.u[n], S.u[n + 2 * N], S.u[n + N]};
+    const double pd = pMax > 0 ? S.p[n] - B[n] - mean : 0.0;
+    a.toConservative(S.z[n], u, temp[n], pd, &S.soln[S.nvar * n]);
+  }
+}
 
 /** nekRS' solution to the host and to WAKE3D's array */
 void send()
@@ -514,6 +608,10 @@ void send()
     fluid->o_U.copyTo(S.u.data() + d * static_cast<size_t>(N), N, d * offset);
   }
   fluid->o_P.copyTo(S.p.data(), N);
+  if (S.in.abl) {
+    sendAbl();
+    return;
+  }
   for (dlong n = 0; n < N; n++) {
     const double u[3] = {S.u[n], S.u[n + static_cast<size_t>(N)], S.u[n + 2 * static_cast<size_t>(N)]};
     double *q = &S.soln[S.nvar * static_cast<size_t>(n)];
@@ -558,6 +656,9 @@ std::vector<double> changeByMotion(const std::vector<double> &uReceived, size_t 
  *  and in elements that had no solution. */
 void receive()
 {
+  if (!S.in.receive) {
+    return;
+  }
   const auto &fluid = S.nrs->fluid;
   mesh_t *mesh = S.mesh;
   const size_t N = mesh->Nlocal, offset = fluid->fieldOffset;
@@ -1019,10 +1120,22 @@ void setup()
   S.movingMesh = platform->options.compareArgs("MOVING MESH", "TRUE");
   S.time = nekrs::startTime();
 
+  if (S.in.abl) {
+    auto &scalar = S.nrs->scalar;
+    if (!scalar || !scalar->nameToIndex.count(S.in.temperature) || S.movingMesh) {
+      fail("input.nekrs: an ABL needs the scalar " + S.in.temperature + " and a mesh at rest");
+    }
+    S.temperatureId = scalar->nameToIndex.at(S.in.temperature);
+    auto &a = S.in.ablState;
+    a.gamma = S.in.gamma;
+    a.p00 = S.in.p;
+    a.U = S.U;
+  }
+
   buildMesh();
 
-  S.matchPressure = S.in.pressureLevel == "match" ||
-                    (S.in.pressureLevel == "auto" && S.nrs->fluid->ellipticSolverP->nullSpace());
+  S.matchPressure = S.in.receive && (S.in.pressureLevel == "match" ||
+                    (S.in.pressureLevel == "auto" && S.nrs->fluid->ellipticSolverP->nullSpace()));
 
   for (const auto &name : S.in.scalars) {
     auto &scalar = S.nrs->scalar;
@@ -1038,6 +1151,9 @@ void setup()
     S.scalarPositive.push_back(name == "k" || name == "tau");
   }
 
+  if (!S.in.receive && S.nrs->neknek) {
+    fail("receive: 0 is for a case without interpolation boundaries");
+  }
   if (S.nrs->neknek) {
     if (S.nrs->neknek->hasField("scalar")) {
       for (const int is : S.nrs->neknek->getField("scalar").filter) {
@@ -1067,6 +1183,14 @@ void setup()
     printf("wake3d: %g between exchanges is %g in nekRS' units: %d steps of dt= %g\n",
            S.in.dt, window, S.substeps, S.dt);
     printf("wake3d: pressure level: %s\n", S.matchPressure ? "matched to the received pressure" : "nekRS' own");
+    if (!S.in.receive) {
+      printf("wake3d: nekRS donates only\n");
+    }
+    if (S.in.abl) {
+      const auto &a = S.in.ablState;
+      printf("wake3d: ABL sent with z up: theta_ref %g K, velocity unit %.6g m/s, grid unit %g m, |g| %.6g m/s^2\n",
+             a.thetaRef, a.V(), a.gridUnit, a.gravity());
+    }
   }
   nekrs::udfExecuteStep(S.time, S.tstep, 0);
   predictReceptorNodes();
