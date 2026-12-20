@@ -24,7 +24,7 @@ PRESETS = {
     "gabls1": dict(
         casedata=dict(lref=100.0, uref=8.0, theta_ref=263.5, xlen=400.0, ylen=400.0, zlen=400.0,
                       number_elements_x=20, number_elements_y=20, number_elements_z=20,
-                      ug_x=8.0, ug_z=0.0, latitude=73.0, coriolis_horizontal=1,
+                      ug_x=8.0, ug_z=0.0, latitude=73.0, coriolis_horizontal=-1,
                       theta_heights="0 100 400", theta_values="265 265 268", theta_top_gradient=0.01,
                       theta_perturb=0.1, theta_perturb_height=50.0, theta_perturb_kx=23, theta_perturb_kz=13,
                       surface_mode="cooling", surface_theta=265.0, surface_cooling_rate=-0.25,
@@ -57,6 +57,23 @@ PRESETS = {
                       closure="smagorinsky", cs=0.135, prandtl_turb=1 / 3, top_bc="slip", sponge="none",
                       start_time_statistics=1e9),
         run=dict(order=7, cubature=9, end_time=20000.0, dt="targetCFL=2 + max=2e-2", checkpoint=2000,
+                 filter="hpfrt + nModes=1 + scalingCoeff=10", nu=1 / 50e6)),
+    # Kynema-SGF convective ABL for the NREL 5MW (convective_abl.inp) at about 4x the benchmark spacing (40 m):
+    # 5120 x 1920 x 5120 m (x east, y up, z north). Wind 11.4 m/s at 90 m from 240 deg by the hub-height
+    # controller (no geostrophic wind), Coriolis at 40 deg with the full rotation vector and a 86400 s period
+    # (as the input), M84 SGS TKE.
+    "nrel5mw_coarse": dict(
+        casedata=dict(lref=100.0, uref=10.0, theta_ref=300.0, xlen=5120.0, ylen=1920.0, zlen=5120.0,
+                      number_elements_x=18, number_elements_y=7, number_elements_z=18,
+                      ug_x=0.0, ug_z=0.0, latitude=40.0, omega=7.27220521664304e-5, coriolis_horizontal=1,
+                      theta_heights="0 750 850 2000", theta_values="300 300 308 311.45", theta_top_gradient=0.003,
+                      theta_perturb=0.8, theta_perturb_height=50.0, theta_perturb_kx=8, theta_perturb_kz=5,
+                      surface_mode="flux", surface_heat_flux=0.005,
+                      z0=0.01, z1=5.0, kappa=0.41, beta_m=4.8, beta_h=7.8, gamma_m=16.0, gamma_h=16.0,
+                      closure="m84", tke_initial="0.4 250 3 1e-6", top_bc="slip", sponge="none",
+                      forcing_height=90.0, forcing_speed=11.4, forcing_direction=240.0, forcing_tau=300.0,
+                      theta_profile_interval=1000.0, start_time_statistics=1e9),
+        run=dict(order=7, cubature=9, end_time=20000.0, dt="targetCFL=2 + max=5e-2", checkpoint=2000,
                  filter="hpfrt + nModes=1 + scalingCoeff=10", nu=1 / 50e6)),
 }
 
@@ -123,8 +140,8 @@ def write_par(path, cd, run):
             f.write("numSteps = %d\n" % run["num_steps"])
         else:
             f.write("endTime = %.10g # %.0f s\n" % (run["end_time"] * cd["uref"] / cd["lref"], run["end_time"]))
-        f.write("\ndt = %s\ntimeStepper = tombo2\n\ncheckpointInterval = %d\n\n%s\nscalars = TEMPERATURE\n\n"
-                % (run["dt"], run["checkpoint"], reg))
+        f.write("\ndt = %s\ntimeStepper = tombo2\n\ncheckpointInterval = %d\n\n%s\nscalars = TEMPERATURE%s\n\n"
+                % (run["dt"], run["checkpoint"], reg, ", K" if closure == "m84" else ""))
         f.write("[PROBLEMTYPE]\nequation = navierStokes%s\n\n" % variable)
         f.write("[FLUID PRESSURE]\nsolver = cg+flexible\nresidualTol = 1e-04\npreconditioner = multigrid\n"
                 "smootherType = JAC+Chebyshev\n\n")
@@ -132,6 +149,9 @@ def write_par(path, cd, run):
                 "rho = 1.0\nviscosity = %.10g\n\n" % (VELOCITY_TOP[cd["top_bc"]], run["nu"]))
         f.write("[SCALAR TEMPERATURE]\nboundaryTypeMap = udfNeumann, udfNeumann\nresidualTol = 1e-06\n"
                 "rhoCp = 1.0\nconductivity = %.10g\n\n" % run["nu"])
+        if closure == "m84":   # diffusivity set by the udf (mu + 2 nu_t)
+            f.write("[SCALAR K]\nboundaryTypeMap = zeroNeumann, zeroNeumann\nresidualTol = 1e-06\n"
+                    "transportCoeff = 1.0\ndiffusionCoeff = %.10g\n\n" % run["nu"])
         f.write("[FLUID PRESSURE BOOMERAMG]\niterations = 1\n\n[CASEDATA]\n")
         for k, v in cd.items():
             f.write("%s = %s\n" % (k, v))

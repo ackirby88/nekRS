@@ -1,13 +1,18 @@
-// Momentum sources (nondimensional; y is the vertical): Coriolis with the geostrophic wind (Ug, Wg)
-// in place of the large-scale pressure gradient, the horizontal-rotation terms (p_bcor, if not
-// switched off), Boussinesq buoyancy on temp = theta/theta_ref - 1, a sponge relaxing the velocity to
-// the geostrophic wind near the top, minus the divergence of the mean-field (MFEV) stress.
+// Momentum sources (nondimensional; y is the vertical, x east, z north: see README "Axes"): Coriolis
+// with the geostrophic wind (Ug, Wg) in place of the large-scale pressure gradient, the horizontal-
+// rotation terms (p_bcor; p_coriolisMode 1: -2 Omega x u with Omega along north (z) and up (y);
+// -1: the form of examples/gabls1, kept to reproduce runs made with it), Boussinesq buoyancy on
+// temp = theta/theta_ref - 1, a sponge relaxing the velocity to the geostrophic wind near the top,
+// the uniform driving force (FX, FZ) of the hub-height wind controller, minus the divergence of the
+// mean-field (MFEV) stress.
 @kernel void ablForcing(const dlong Ntotal,
                         const dlong offset,
                         @ restrict const dfloat *Y,
                         @ restrict const dfloat *S,
                         @ restrict const dfloat *U,
                         @ restrict const dfloat *divTAU,
+                        const dfloat FX,
+                        const dfloat FZ,
                         @ restrict dfloat *OUT)
 {
   for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
@@ -28,9 +33,17 @@
       }
 #endif
 
-      OUT[n + 0 * offset] = p_fcor * (w - p_UgZ) + (p_UgX - u) * fac - divTAU[n + 0 * offset];
-      OUT[n + 1 * offset] = p_bcor * w + temp * p_gacc;
-      OUT[n + 2 * offset] = -p_fcor * (u - p_UgX) - p_bcor * v + (p_UgZ - w) * fac - divTAU[n + 1 * offset];
+      dfloat cx = 0, cy = 0, cz = 0; // horizontal-rotation Coriolis terms
+#if p_coriolisMode == 1
+      cx = -p_bcor * v;
+      cy = p_bcor * u;
+#elif p_coriolisMode == -1
+      cy = p_bcor * w;
+      cz = -p_bcor * v;
+#endif
+      OUT[n + 0 * offset] = p_fcor * (w - p_UgZ) + cx + (p_UgX - u) * fac + FX - divTAU[n + 0 * offset];
+      OUT[n + 1 * offset] = cy + temp * p_gacc;
+      OUT[n + 2 * offset] = -p_fcor * (u - p_UgX) + cz + (p_UgZ - w) * fac + FZ - divTAU[n + 1 * offset];
     }
   }
 }
@@ -59,6 +72,67 @@
       const dfloat mut = LAM2[n] * magS;
       MUE[n] = mueLam + mut;
       COND[n] = condLam + mut * invPrt;
+    }
+  }
+}
+
+// One-equation SGS TKE model (Moeng 1984; Kynema-SGF OneEqKsgsM84), nondimensional:
+//   l = Delta, or min(Delta, C_l sqrt(k)/N) where N^2 = gacc dtemp/dy > 0;   l >= 1e-3 Delta
+//   nu_t = C_k l sqrt(k), Pr_t = 1/(1 + 2 l/Delta), C_eps = C_e1 + C_e2 l/Delta (C_eps_ground below
+//   the height Delta, as Kynema's first cell above the wall-model ground)
+//   viscosity mu + nu_t; temperature cond + nu_t/Pr_t; k diffusivity mu + 2 nu_t
+//   SRC = nu_t 2 S_ij S_ij - nu_t/Pr_t N^2 (explicit); IMPL = C_eps sqrt(k)/l (implicit: - IMPL k)
+// SO holds S_11, S_12, S_13, S_22, S_23, S_33; DTDY dtemp/dy.
+@kernel void m84(const dlong Ntotal,
+                 const dlong offset,
+                 const dfloat mueLam,
+                 const dfloat condLam,
+                 @ restrict const dfloat *Y,
+                 @ restrict const dfloat *SO,
+                 @ restrict const dfloat *K,
+                 @ restrict const dfloat *DTDY,
+                 @ restrict const dfloat *DELTA,
+                 @ restrict dfloat *MUE,
+                 @ restrict dfloat *COND,
+                 @ restrict dfloat *DIFFK,
+                 @ restrict dfloat *SRC,
+                 @ restrict dfloat *IMPL)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal) {
+      const dfloat s11 = SO[n + 0 * offset];
+      const dfloat s12 = SO[n + 1 * offset];
+      const dfloat s13 = SO[n + 2 * offset];
+      const dfloat s22 = SO[n + 3 * offset];
+      const dfloat s23 = SO[n + 4 * offset];
+      const dfloat s33 = SO[n + 5 * offset];
+      const dfloat S2 = 2 * (s11 * s11 + s22 * s22 + s33 * s33) + 4 * (s12 * s12 + s13 * s13 + s23 * s23);
+      const dfloat k = (K[n] > 0) ? K[n] : 0.0;
+      const dfloat delta = DELTA[n];
+      const dfloat N2 = p_gacc * DTDY[n];
+      dfloat l = delta;
+      if (N2 > 0 && k > 0) {
+        const dfloat ls = p_tkeCl * sqrt(k / N2);
+        if (ls < l) l = ls;
+      }
+      if (l < 1e-3 * delta) l = 1e-3 * delta;
+      const dfloat nut = p_tkeCk * l * sqrt(k);
+      const dfloat invPrt = 1 + 2 * l / delta;
+      MUE[n] = mueLam + nut;
+      COND[n] = condLam + nut * invPrt;
+      DIFFK[n] = mueLam + 2 * nut;
+      SRC[n] = nut * S2 - nut * invPrt * N2;
+      const dfloat ce = (Y[n] < delta) ? p_tkeCeGround : p_tkeCe1 + p_tkeCe2 * l / delta;
+      IMPL[n] = ce * sqrt(k) / l;
+    }
+  }
+}
+
+@kernel void clipBelow(const dlong Ntotal, const dfloat lo, @ restrict dfloat *X)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal && X[n] < lo) {
+      X[n] = lo;
     }
   }
 }

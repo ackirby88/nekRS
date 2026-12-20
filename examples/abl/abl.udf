@@ -11,14 +11,18 @@
 //     rate) or prescribed kinematic heat flux.
 //   * Closures: "mfev" (high-pass filter relaxation in the .par plus the mean-field eddy viscosity of the
 //     example), "smagorinsky" (Cs, with Mason-Thomson wall damping, through the variable viscosity),
+//     "m84" (one-equation SGS TKE, Moeng 1984 as Kynema-SGF OneEqKsgsM84: scalar K in the .par),
 //     "none" (filter only).
+//   * Axes: x east, y up, z north (a left-handed frame; the right-handed (x, z, y) is (east, north, up)).
 //
 // [CASEDATA] keys (defaults in brackets; make_case.py writes them):
 //   lref uref theta_ref                      scales [100 m, 8 m/s, theta at the ground]
 //   xlen ylen zlen                           domain [m]
 //   number_elements_x/_y/_z
 //   ug_x ug_z                                geostrophic wind [m/s]
-//   latitude omega coriolis_horizontal       [deg, 7.2921159e-5 1/s, 1]: 0 drops the 2 Omega cos(lat) terms
+//   latitude omega coriolis_horizontal       [deg, 7.2921159e-5 1/s, 1]: the 2 Omega cos(lat) terms:
+//                                            1 -2 Omega x u (Omega along north and up), 0 none,
+//                                            -1 the form of examples/gabls1 (to reproduce runs made with it)
 //   theta_heights theta_values               initial theta(height), piecewise linear, constant beyond the ends
 //   theta_top_gradient                       [K/m] flux of theta through the top
 //   theta_perturb theta_perturb_height       [K, m] sin(kx x) sin(kz z) below the height (example: 0.1 K, 50 m)
@@ -32,6 +36,14 @@
 //   top_bc                                   dirichlet (geostrophic wind) | slip   (make_case.py: boundaryTypeMap)
 //   sponge sponge_start sponge_rate          none | exp (the example: exp(-ylen (ylen - y)) in lref units) | rayleigh [m, 1/s]
 //   start_time_statistics                    [s]
+//   tke_constants                            [0.1 0.19 0.74 0.76 3.9] C_k C_e1 C_e2 C_l C_eps_ground (m84)
+//   tke_initial                              [0.4 250 3 1e-6] k0[m^2/s^2] z_top[m] exponent k_min: k = k0 (1 - z/z_top)^exponent
+//                                            below z_top (Beare et al.), k_min elsewhere and as the floor (m84)
+//   forcing_height                           [0: off] hub-height wind controller [m] (Kynema ABLForcing)
+//   forcing_speed forcing_direction          [m/s, deg the wind comes from, 270 = from the west]
+//   forcing_tau                              [300 s] controller time: F = 2 e/tau + int e dt/tau^2, e = target - <u>(z_h)
+//   forcing_integral_x forcing_integral_z    [0] initial int e dt / tau^2 [m/s^2] (restarts: last abl_forcing.dat)
+//   theta_profile_interval                   [0: off] writes avg_theta.dat (z[m] theta[K]) every so many s
 #include "tavg.hpp"
 #include <numeric>
 #include <sstream>
@@ -55,6 +67,12 @@ static double Z0 = 0.1, Z1 = 1.0, KAPPA = 0.4, BETAM = 4.8, BETAH = 7.8, GAMMAM 
 static double CS = 0.135, PRT = 1.0 / 3.0;
 static double SPONGE_START = 0, SPONGE_RATE = 0;
 static double startTimeStatistics = 1e30;
+static std::vector<double> TKE_C{0.1, 0.19, 0.74, 0.76, 3.9}, TKE_INIT{0.4, 250, 3, 1e-6};
+static double FORCING_HEIGHT = 0, FORCING_SPEED = 0, FORCING_DIR = 270, FORCING_TAU = 300;
+static double FORCING_IX = 0, FORCING_IZ = 0, THETA_PROFILE_INTERVAL = 0;
+static double forceX = 0, forceZ = 0, lastForcingTime = -1, nextThetaProfile = 0;
+static int kIndex = -1;
+static occa::memory o_delta, o_srcK, o_implK;
 
 // derived, nondimensional
 static double T0S, SCOOLRATE, ZWALL, QSN;
@@ -243,7 +261,12 @@ auto planarAverage()
 void userSource(double time)
 {
   auto mesh = nrs->meshV;
-  ablForcing(mesh->Nlocal, nrs->fieldOffset, nrs->meshV->o_y, nrs->scalar->o_S, nrs->scalar->o_U, o_divTau, nrs->fluid->o_EXT);
+  ablForcing(mesh->Nlocal, nrs->fieldOffset, nrs->meshV->o_y, nrs->scalar->o_S, nrs->scalar->o_U, o_divTau,
+             static_cast<dfloat>(forceX), static_cast<dfloat>(forceZ), nrs->fluid->o_EXT);
+  if (CLOSURE == "m84") {
+    auto o_ext = nrs->scalar->o_EXT.slice(nrs->scalar->fieldOffsetScan[kIndex], mesh->Nlocal);
+    platform->linAlg->axpby(mesh->Nlocal, 1.0, o_srcK, 1.0, o_ext);
+  }
 
   if (CLOSURE == "mfev") {
     auto o_divTauY = o_divTau.slice(2 * nrs->fieldOffset, nrs->fieldOffset);
@@ -258,6 +281,29 @@ void userProperties(double time)
   platform->options.getArgs("FLUID VISCOSITY", mueLam);
   platform->options.getArgs("SCALAR00 DIFFUSIONCOEFF", condLam);
   auto o_S = nrs->strainRate();
+  if (CLOSURE == "m84") {
+    // dtemp/dy (continuous)
+    poolDeviceMemory<dfloat> o_work(3 * nrs->fieldOffset), o_grad(3 * nrs->fieldOffset);
+    auto o_temp = nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[0], nrs->fieldOffset);
+    for (int i = 0; i < 3; i++) o_work.copyFrom(o_temp, nrs->fieldOffset, i * nrs->fieldOffset);
+    vecGradY(mesh->Nelements, mesh->o_vgeo, mesh->o_D, nrs->fieldOffset, mesh->o_invAJw, o_work, o_grad);
+    nrs->qqt->startFinish("+", o_grad, nrs->fieldOffset);
+    m84(mesh->Nlocal,
+        nrs->fluid->fieldOffset,
+        mueLam,
+        condLam,
+        mesh->o_y,
+        o_S,
+        nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[kIndex], mesh->Nlocal),
+        o_grad,
+        o_delta,
+        nrs->fluid->o_diffusionCoeff(),
+        nrs->scalar->o_diffusionCoeff("temperature"),
+        nrs->scalar->o_diffusionCoeff("k"),
+        o_srcK,
+        o_implK);
+    return;
+  }
   smagorinsky(mesh->Nlocal,
               nrs->fluid->fieldOffset,
               mueLam,
@@ -355,6 +401,12 @@ void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
 
   kernelInfo.define("p_fcor") = 2 * OMEGA * LREF / UREF * sin(LAT * M_PI / 180);
   kernelInfo.define("p_bcor") = CORIOLIS_HORIZONTAL ? 2 * OMEGA * LREF / UREF * cos(LAT * M_PI / 180) : 0.0;
+  kernelInfo.define("p_coriolisMode") = CORIOLIS_HORIZONTAL;
+  kernelInfo.define("p_tkeCk") = TKE_C[0];
+  kernelInfo.define("p_tkeCe1") = TKE_C[1];
+  kernelInfo.define("p_tkeCe2") = TKE_C[2];
+  kernelInfo.define("p_tkeCl") = TKE_C[3];
+  kernelInfo.define("p_tkeCeGround") = TKE_C[4];
   kernelInfo.define("p_gacc") = GACC;
   kernelInfo.define("p_cond") = cond;
   kernelInfo.define("p_TsGrad") = THETA_TOP_GRAD * LREF / TREF;
@@ -414,8 +466,21 @@ void UDF_Setup0(MPI_Comm comm, setupAide &options)
   get("sponge_start", SPONGE_START);
   get("sponge_rate", SPONGE_RATE);
   get("start_time_statistics", startTimeStatistics);
+  if (par->extract("casedata", "tke_constants", s)) TKE_C = parseList(s);
+  if (par->extract("casedata", "tke_initial", s)) TKE_INIT = parseList(s);
+  nekrsCheck(TKE_C.size() != 5 || TKE_INIT.size() != 4, MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
+             "tke_constants: C_k C_e1 C_e2 C_l C_eps_ground; tke_initial: k0 z_top exponent k_min");
+  get("forcing_height", FORCING_HEIGHT);
+  get("forcing_speed", FORCING_SPEED);
+  get("forcing_direction", FORCING_DIR);
+  get("forcing_tau", FORCING_TAU);
+  get("forcing_integral_x", FORCING_IX);
+  get("forcing_integral_z", FORCING_IZ);
+  get("theta_profile_interval", THETA_PROFILE_INTERVAL);
+  nekrsCheck(CORIOLIS_HORIZONTAL < -1 || CORIOLIS_HORIZONTAL > 1, MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
+             "coriolis_horizontal: 1 | 0 | -1");
   nekrsCheck(SURFACE_MODE != "cooling" && SURFACE_MODE != "flux", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "surface_mode: cooling | flux");
-  nekrsCheck(CLOSURE != "mfev" && CLOSURE != "smagorinsky" && CLOSURE != "none", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "closure: mfev | smagorinsky | none");
+  nekrsCheck(CLOSURE != "mfev" && CLOSURE != "smagorinsky" && CLOSURE != "m84" && CLOSURE != "none", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "closure: mfev | smagorinsky | m84 | none");
   if (TS0 == 0) TS0 = THETA_V.empty() ? TREF : THETA_V.front();
 
   // lengths in units of lref, times in lref/uref
@@ -425,9 +490,44 @@ void UDF_Setup0(MPI_Comm comm, setupAide &options)
   startTimeStatistics *= UREF / LREF;
 }
 
+// target wind of the controller (nondim; x east, z north): from FORCING_DIR degrees
+static void forcingTarget(double &ux, double &uz)
+{
+  const double a = FORCING_DIR * M_PI / 180;
+  ux = -FORCING_SPEED * std::sin(a) / UREF;
+  uz = -FORCING_SPEED * std::cos(a) / UREF;
+}
+
+// plane averages o_fld (nFields, fieldOffset apart) at the heights yp (rank 0's points; nondim);
+// the result on all ranks, field-major
+static std::vector<dfloat> columnValues(pointInterpolation_t *&ip, std::vector<dfloat> &yp,
+                                        int nFields, const occa::memory &o_fld)
+{
+  auto mesh = nrs->meshV;
+  const int np = (platform->comm.mpiRank() == 0) ? yp.size() : 0;
+  if (!ip) {
+    std::vector<dfloat> xp(np, 0.0), zp(np, 0.0), y(yp.begin(), yp.begin() + np);
+    // never deleted: its destructor would call MPI after MPI_Finalize
+    ip = new pointInterpolation_t(mesh, platform->comm.mpiComm());
+    ip->setPoints(xp, y, zp);
+    ip->find(pointInterpolation_t::VerbosityLevel::None);
+  }
+  poolDeviceMemory<dfloat> o_out(std::max(1, nFields * np));
+  ip->eval(nFields, nrs->fieldOffset, o_fld, np, o_out);
+  std::vector<dfloat> out(nFields * yp.size(), 0.0);
+  if (np) o_out.copyTo(out, out.size());
+  MPI_Bcast(out.data(), out.size(), MPI_DFLOAT, 0, platform->comm.mpiComm());
+  return out;
+}
+
 void UDF_Setup()
 {
   auto mesh = nrs->meshV;
+  if (CLOSURE == "m84") {
+    nekrsCheck(!nrs->scalar->nameToIndex.count("k"), platform->comm.mpiComm(), EXIT_FAILURE, "%s\n",
+               "closure m84 needs the scalar K (make_case.py adds it)");
+    kIndex = nrs->scalar->nameToIndex.at("k");
+  }
 
   o_divTau.resize(3 * nrs->fieldOffset);
   platform->linAlg->fill(o_divTau.size(), 0.0, o_divTau);
@@ -476,16 +576,31 @@ void UDF_Setup()
       }
       U[n + 0 * nrs->fieldOffset] = UGX / UREF;
       U[n + 2 * nrs->fieldOffset] = UGZ / UREF;
+      if (FORCING_HEIGHT > 0) forcingTarget(U[n + 0 * nrs->fieldOffset], U[n + 2 * nrs->fieldOffset]);
       T[n] = temp;
     }
     nrs->scalar->o_U.copyFrom(U.data(), U.size());
     nrs->scalar->o_S.copyFrom(T.data(), T.size());
+    if (CLOSURE == "m84") {
+      // Beare et al. profile of k (k0 (1 - z/z_top)^exponent below z_top), k_min elsewhere
+      std::vector<dfloat> K(mesh->Nlocal);
+      const double kmin = TKE_INIT[3] / (UREF * UREF);
+      for (int n = 0; n < mesh->Nlocal; n++) {
+        const double zDim = y[n] * LREF;
+        double k = kmin;
+        if (TKE_INIT[1] > 0 && zDim < TKE_INIT[1]) {
+          k = std::max(kmin, TKE_INIT[0] / (UREF * UREF) * std::pow(1 - zDim / TKE_INIT[1], TKE_INIT[2]));
+        }
+        K[n] = k;
+      }
+      nrs->scalar->o_S.copyFrom(K.data(), K.size(), nrs->scalar->fieldOffsetScan[kIndex]);
+    }
   }
 
-  if (CLOSURE == "smagorinsky") {
+  if (CLOSURE == "smagorinsky" || CLOSURE == "m84") {
     // lambda^2 = 1 / ((Cs Delta)^-2 + (kappa (y + z0))^-2), Delta = (element volume)^(1/3) / N
     auto [x, y, z] = mesh->xyzHost();
-    std::vector<dfloat> lam2(nrs->fieldOffset, 0.0);
+    std::vector<dfloat> lam2(nrs->fieldOffset, 0.0), deltaV(nrs->fieldOffset, 1.0);
     for (dlong e = 0; e < mesh->Nelements; e++) {
       double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
       for (int i = 0; i < mesh->Np; i++) {
@@ -501,10 +616,22 @@ void UDF_Setup()
         const auto n = e * mesh->Np + i;
         const double a = CS * delta, b = KAPPA * (y[n] + Z0 / LREF);
         lam2[n] = 1.0 / (1.0 / (a * a) + 1.0 / (b * b));
+        deltaV[n] = delta;
       }
     }
     o_lam2.resize(nrs->fieldOffset);
     o_lam2.copyFrom(lam2);
+    if (CLOSURE == "m84") {
+      o_delta = platform->device.malloc<dfloat>(nrs->fieldOffset);
+      o_delta.copyFrom(deltaV.data(), deltaV.size()); // (entries: the memory is typed)
+      o_srcK = platform->device.malloc<dfloat>(nrs->fieldOffset);
+      o_implK = platform->device.malloc<dfloat>(nrs->fieldOffset);
+      platform->linAlg->fill(nrs->fieldOffset, 0.0, o_srcK);
+      platform->linAlg->fill(nrs->fieldOffset, 0.0, o_implK);
+      nrs->scalar->userImplicitLinearTerm = [](double, int is) -> occa::memory {
+        return is == kIndex ? o_implK.slice(0, nrs->meshV->Nlocal) : occa::memory();
+      };
+    }
     nrs->userProperties = &userProperties;
   }
 
@@ -526,6 +653,11 @@ void UDF_ExecuteStep(double time, int tstep)
   }
 
   auto mesh = nrs->meshV;
+
+  if (CLOSURE == "m84") { // k >= k_min
+    auto o_k = nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[kIndex], mesh->Nlocal);
+    clipBelow(mesh->Nlocal, static_cast<dfloat>(TKE_INIT[3] / (UREF * UREF)), o_k);
+  }
 
   if (nrs->timeStepConverged && time >= startTimeStatistics) avg->run(time);
 
@@ -578,6 +710,60 @@ void UDF_ExecuteStep(double time, int tstep)
     visMF(mesh->Nlocal, nrs->fieldOffset, static_cast<dfloat>(scale), o_ddyAvg, o_visMF);
     divStress(mesh->Nelements, nrs->fieldOffset, mesh->o_invAJw, mesh->o_vgeo, mesh->o_D, o_visMF, o_ddyAvg, o_divTau);
     nrs->qqt->startFinish("+", o_divTau, nrs->fieldOffset);
+  }
+  // hub-height wind controller: F = 2 e/tau + int e dt/tau^2 (critically damped for d<u>/dt = F)
+  static double uHub = 0, wHub = 0;
+  if (FORCING_HEIGHT > 0) {
+    static pointInterpolation_t *ip = nullptr;
+    static std::vector<dfloat> yp{static_cast<dfloat>(FORCING_HEIGHT / LREF)};
+    static double ix = FORCING_IX * LREF / (UREF * UREF), iz = FORCING_IZ * LREF / (UREF * UREF);
+    const auto v = columnValues(ip, yp, 2, o_avg);
+    uHub = v[0];
+    wHub = v[1];
+    double tx, tz;
+    forcingTarget(tx, tz);
+    const double ex = tx - uHub, ez = tz - wHub, tau = FORCING_TAU / tREF;
+    if (lastForcingTime >= 0) {
+      ix += ex * (time - lastForcingTime) / (tau * tau);
+      iz += ez * (time - lastForcingTime) / (tau * tau);
+    }
+    lastForcingTime = time;
+    forceX = 2 * ex / tau + ix;
+    forceZ = 2 * ez / tau + iz;
+    if (platform->comm.mpiRank() == 0 && tstep % 20 == 0) {
+      // time [s], force [m/s^2] east, north, <u> at the forcing height [m/s] east, north, integral part [m/s^2]
+      FILE *ff = fopen("abl_forcing.dat", "a");
+      if (ff) {
+        const double a = UREF * UREF / LREF;
+        fprintf(ff, "%d %.6e %.8e %.8e %.6e %.6e %.8e %.8e\n", tstep, time * tREF, forceX * a, forceZ * a, uHub * UREF,
+                wHub * UREF, ix * a, iz * a);
+        fclose(ff);
+      }
+    }
+  }
+
+  // mean theta profile (Kynema's avg_theta.dat for ABLMeanBoussinesq)
+  if (THETA_PROFILE_INTERVAL > 0 && time * tREF >= nextThetaProfile) {
+    static pointInterpolation_t *ip = nullptr;
+    static std::vector<dfloat> yp;
+    if (yp.empty()) {
+      const auto yMin = platform->linAlg->min(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+      const auto yMax = platform->linAlg->max(mesh->Nlocal, mesh->o_y, platform->comm.mpiComm());
+      const int np = NUMBER_ELEMENTS_Y * mesh->N + 1;
+      for (int i = 0; i < np; i++) yp.push_back(yMin + (yMax - yMin) * i / (np - 1));
+    }
+    const auto v = columnValues(ip, yp, 3, o_avg);
+    if (platform->comm.mpiRank() == 0) {
+      FILE *ft = fopen("avg_theta.dat", "w");
+      if (ft) {
+        fprintf(ft, "# plane-averaged theta at t = %.6e s (step %d)\n# z[m] theta[K]\n", time * tREF, tstep);
+        for (size_t i = 0; i < yp.size(); i++) {
+          fprintf(ft, "%.6e %.8e\n", yp[i] * LREF, (1 + v[2 * yp.size() + i]) * TREF);
+        }
+        fclose(ft);
+      }
+    }
+    while (nextThetaProfile <= time * tREF) nextThetaProfile += THETA_PROFILE_INTERVAL;
   }
   o_avg.clear();
 
