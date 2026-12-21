@@ -35,6 +35,8 @@
 //   cs prandtl_turb                          [0.135, 1/3] (smagorinsky)
 //   top_bc                                   dirichlet (geostrophic wind) | slip   (make_case.py: boundaryTypeMap)
 //   sponge sponge_start sponge_rate          none | exp (the example: exp(-ylen (ylen - y)) in lref units) | rayleigh [m, 1/s]
+//                                            (to the geostrophic wind) | rayleigh_mean (u, w to their plane averages, v to 0:
+//                                            damps fluctuations only, for the controller-driven cases)
 //   start_time_statistics                    [s]
 //   tke_constants                            [0.1 0.19 0.74 0.76 3.9] C_k C_e1 C_e2 C_l C_eps_ground (m84)
 //   tke_initial                              [0.4 250 3 1e-6] k0[m^2/s^2] z_top[m] exponent k_min: k = k0 (1 - z/z_top)^exponent
@@ -42,9 +44,32 @@
 //   forcing_height                           [0: off] hub-height wind controller [m] (Kynema ABLForcing)
 //   forcing_speed forcing_direction          [m/s, deg the wind comes from, 270 = from the west]
 //   forcing_tau                              [300 s] controller time: F = 2 e/tau + int e dt/tau^2, e = target - <u>(z_h)
-//   forcing_integral_x forcing_integral_z    [0] initial int e dt / tau^2 [m/s^2] (restarts: last abl_forcing.dat)
+//   forcing_integral_x forcing_integral_z    [0] initial int e dt / tau^2 [m/s^2] (a restart reads abl_forcing_state.dat;
+//                                            these only when no line of it matches the restart time)
 //   theta_profile_interval                   [0: off] writes avg_theta.dat (z[m] theta[K]) every so many s
+//   theta_perturb_mode                       [sin] sin (above) | random: Kynema's theta_amplitude N(0,1) below
+//                                            theta_perturb_height (a hash of the node position, so shared nodes agree)
+//   theta_perturb_seed                       [1] (random)
+//   buoyancy_reference                       [constant] constant: g (theta/theta_ref - 1); plane_mean: g (theta - <theta>(z))/theta_ref,
+//                                            the plane average removed (it is hydrostatic; otherwise the pressure solve has
+//                                            to balance it, and its residual leaves a mean vertical velocity)
+//   perturb_velocity                         [0] Kynema's ABL.perturb_velocity: u_east += dU e^0.5/h z e^(-(z/h)^2/2)
+//                                            cos(2 pi nU north/zlen), u_north += dV ... cos(2 pi nV east/xlen)
+//   perturb_ref_height perturb_periods perturb_delta   [50 m, "4 4", "1 1" m/s] h, nU nV, dU dV
+//   tke_initial_value                        [k_min] k above z_top of tke_initial (Kynema init_tke 0.1 without the
+//                                            Beare profile; tiny with it)
+//   stats_interval                           [20] steps between abl_stats.dat lines (0: off)
+//   profile_interval                         [0: off] s between profile blocks in abl_profiles.dat
+//   stats_heights                            ["27 90 153"] m, added to the profile heights; the time series reports
+//                                            hub (stats_hub_height [forcing_height or 90]) and shear/veer between the
+//                                            first and last of these
+// Restarts: the controller integral is written with every checkpoint to abl_forcing_state.dat (t[s], integral
+// east, north [m/s^2]) and read back on a restart (the line whose time matches the restart time); the
+// forcing_integral_x/_z keys are only the fallback when no line matches.
 #include "tavg.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <numeric>
 #include <sstream>
 
@@ -52,6 +77,8 @@ std::unique_ptr<tavg> avg;
 
 static deviceMemory<dfloat> o_divTau;
 static deviceMemory<dfloat> o_lam2;
+static deviceMemory<dfloat> o_meanUW; // plane averages of u, w, temp (sponge rayleigh_mean, buoyancy plane_mean)
+static std::string BUOYANCY_REF = "constant";
 
 static double LREF, UREF, TREF, tREF, GACC;
 static double XLEN, YLEN, ZLEN;
@@ -71,6 +98,17 @@ static std::vector<double> TKE_C{0.1, 0.19, 0.74, 0.76, 3.9}, TKE_INIT{0.4, 250,
 static double FORCING_HEIGHT = 0, FORCING_SPEED = 0, FORCING_DIR = 270, FORCING_TAU = 300;
 static double FORCING_IX = 0, FORCING_IZ = 0, THETA_PROFILE_INTERVAL = 0;
 static double forceX = 0, forceZ = 0, lastForcingTime = -1, nextThetaProfile = 0;
+static double forcingIX = 0, forcingIZ = 0; // controller integral (nondim)
+static bool forcingIntegralSet = false;
+static std::string THETA_PERT_MODE = "sin";
+static long long THETA_PERT_SEED = 1;
+static int PERTURB_VEL = 0;
+static double PERTURB_REF_H = 50;
+static std::vector<double> PERTURB_PERIODS{4, 4}, PERTURB_DELTA{1, 1};
+static double TKE_INIT_VALUE = -1;
+static int STATS_INTERVAL = 20;
+static double PROFILE_INTERVAL = 0, nextProfile = 0, STATS_HUB = -1;
+static std::vector<double> STATS_HEIGHTS{27, 90, 153};
 static int kIndex = -1;
 static occa::memory o_delta, o_srcK, o_implK;
 
@@ -211,6 +249,27 @@ static void wallModel(double uWall, double dTemp, double &uTau, double &thetaTau
   }
 }
 
+// a standard normal number that depends only on the position (quantized) and the seed: nodes shared by
+// elements (and ranks) get the same value, and the field does not depend on the partitioning
+static uint64_t splitmix64(uint64_t x)
+{
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+static double gaussianAt(double x, double y, double z, long long seed)
+{
+  const double q = 1e7; // positions in lref units, quantized to 1e-7
+  uint64_t h = splitmix64(static_cast<uint64_t>(seed));
+  for (double c : {x, y, z}) h = splitmix64(h ^ static_cast<uint64_t>(std::llround(c * q)));
+  const uint64_t h2 = splitmix64(h);
+  const double u1 = (static_cast<double>(h >> 11) + 0.5) / 9007199254740992.0; // (0, 1)
+  const double u2 = static_cast<double>(h2 >> 11) / 9007199254740992.0;
+  return std::sqrt(-2 * std::log(u1)) * std::cos(2 * M_PI * u2);
+}
+
 static double thetaInit(double zDim)
 {
   if (THETA_Z.empty()) return TREF;
@@ -262,7 +321,7 @@ void userSource(double time)
 {
   auto mesh = nrs->meshV;
   ablForcing(mesh->Nlocal, nrs->fieldOffset, nrs->meshV->o_y, nrs->scalar->o_S, nrs->scalar->o_U, o_divTau,
-             static_cast<dfloat>(forceX), static_cast<dfloat>(forceZ), nrs->fluid->o_EXT);
+             static_cast<dfloat>(forceX), static_cast<dfloat>(forceZ), o_meanUW, nrs->fluid->o_EXT);
   if (CLOSURE == "m84") {
     auto o_ext = nrs->scalar->o_EXT.slice(nrs->scalar->fieldOffsetScan[kIndex], mesh->Nlocal);
     platform->linAlg->axpby(mesh->Nlocal, 1.0, o_srcK, 1.0, o_ext);
@@ -415,7 +474,8 @@ void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
   kernelInfo.define("p_UgZ") = UGZ / UREF;
   kernelInfo.define("p_surfaceFlux") = (SURFACE_MODE == "flux") ? 1 : 0;
   kernelInfo.define("p_qs") = QSN;
-  kernelInfo.define("p_spongeMode") = (SPONGE == "exp") ? 1 : (SPONGE == "rayleigh") ? 2 : 0;
+  kernelInfo.define("p_buoyancyPlaneMean") = (BUOYANCY_REF == "plane_mean") ? 1 : 0;
+  kernelInfo.define("p_spongeMode") = (SPONGE == "exp") ? 1 : (SPONGE == "rayleigh") ? 2 : (SPONGE == "rayleigh_mean") ? 3 : 0;
   kernelInfo.define("p_spongeCoef") = YLEN;
   kernelInfo.define("p_spongeStart") = SPONGE_START / LREF;
   kernelInfo.define("p_spongeRate") = SPONGE_RATE * tREF;
@@ -477,6 +537,29 @@ void UDF_Setup0(MPI_Comm comm, setupAide &options)
   get("forcing_integral_x", FORCING_IX);
   get("forcing_integral_z", FORCING_IZ);
   get("theta_profile_interval", THETA_PROFILE_INTERVAL);
+  get("theta_perturb_mode", THETA_PERT_MODE);
+  get("buoyancy_reference", BUOYANCY_REF);
+  nekrsCheck(BUOYANCY_REF != "constant" && BUOYANCY_REF != "plane_mean", MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
+             "buoyancy_reference: constant | plane_mean");
+  {
+    double seed = 1;
+    get("theta_perturb_seed", seed);
+    THETA_PERT_SEED = static_cast<long long>(seed);
+  }
+  get("perturb_velocity", PERTURB_VEL);
+  get("perturb_ref_height", PERTURB_REF_H);
+  if (par->extract("casedata", "perturb_periods", s)) PERTURB_PERIODS = parseList(s);
+  if (par->extract("casedata", "perturb_delta", s)) PERTURB_DELTA = parseList(s);
+  get("tke_initial_value", TKE_INIT_VALUE);
+  get("stats_interval", STATS_INTERVAL);
+  get("profile_interval", PROFILE_INTERVAL);
+  get("stats_hub_height", STATS_HUB);
+  if (par->extract("casedata", "stats_heights", s)) STATS_HEIGHTS = parseList(s);
+  if (STATS_HUB <= 0) STATS_HUB = (FORCING_HEIGHT > 0) ? FORCING_HEIGHT : 90.0;
+  nekrsCheck(PERTURB_PERIODS.size() != 2 || PERTURB_DELTA.size() != 2 || STATS_HEIGHTS.size() < 2, MPI_COMM_SELF,
+             EXIT_FAILURE, "%s\n", "perturb_periods, perturb_delta: two values; stats_heights: two or more");
+  nekrsCheck(THETA_PERT_MODE != "sin" && THETA_PERT_MODE != "random", MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
+             "theta_perturb_mode: sin | random");
   nekrsCheck(CORIOLIS_HORIZONTAL < -1 || CORIOLIS_HORIZONTAL > 1, MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
              "coriolis_horizontal: 1 | 0 | -1");
   nekrsCheck(SURFACE_MODE != "cooling" && SURFACE_MODE != "flux", MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "surface_mode: cooling | flux");
@@ -496,6 +579,46 @@ static void forcingTarget(double &ux, double &uz)
   const double a = FORCING_DIR * M_PI / 180;
   ux = -FORCING_SPEED * std::sin(a) / UREF;
   uz = -FORCING_SPEED * std::cos(a) / UREF;
+}
+
+// controller integral at the start: on a restart the line of abl_forcing_state.dat written with the checkpoint
+// (time within 1e-6 relative or 1e-3 s), else forcing_integral_x/_z
+static void initForcingIntegral(double time)
+{
+  const double a = LREF / (UREF * UREF), tNow = time * tREF;
+  forcingIX = FORCING_IX * a;
+  forcingIZ = FORCING_IZ * a;
+  forcingIntegralSet = true;
+  if (platform->options.getArgs("RESTART FILE NAME").empty()) return;
+  double v[3] = {0, 0, 0};
+  int found = 0;
+  if (platform->comm.mpiRank() == 0) {
+    FILE *fs = fopen("abl_forcing_state.dat", "r");
+    double t, x, z, best = 1e300;
+    while (fs && fscanf(fs, "%lf %lf %lf", &t, &x, &z) == 3) {
+      const double d = std::abs(t - tNow);
+      if (d <= best) { // the last of equal times wins
+        best = d;
+        v[0] = t;
+        v[1] = x;
+        v[2] = z;
+      }
+    }
+    if (fs) fclose(fs);
+    found = (best <= std::max(1e-3, 1e-6 * std::abs(tNow))) ? 1 : 0;
+    if (found) {
+      printf("ABL: controller integral from abl_forcing_state.dat at t = %.6f s: %.8e %.8e m/s^2\n", v[0], v[1], v[2]);
+    } else {
+      printf("ABL: WARNING no line of abl_forcing_state.dat matches the restart time %.6f s; controller integral from "
+             "forcing_integral_x/_z (%g, %g m/s^2)\n", tNow, FORCING_IX, FORCING_IZ);
+    }
+  }
+  MPI_Bcast(&found, 1, MPI_INT, 0, platform->comm.mpiComm());
+  MPI_Bcast(v, 3, MPI_DOUBLE, 0, platform->comm.mpiComm());
+  if (found) {
+    forcingIX = v[1] * a;
+    forcingIZ = v[2] * a;
+  }
 }
 
 // plane averages o_fld (nFields, fieldOffset apart) at the heights yp (rank 0's points; nondim);
@@ -531,6 +654,8 @@ void UDF_Setup()
 
   o_divTau.resize(3 * nrs->fieldOffset);
   platform->linAlg->fill(o_divTau.size(), 0.0, o_divTau);
+  o_meanUW.resize(3 * nrs->fieldOffset);
+  platform->linAlg->fill(o_meanUW.size(), 0.0, o_meanUW);
   platform->app->bc->o_usrwrk.resize(5);
   nrs->userSource = &userSource;
 
@@ -558,25 +683,52 @@ void UDF_Setup()
     avg = std::make_unique<tavg>(nrs->fluid->fieldOffset, tavgFields);
   }
 
-  if (platform->options.getArgs("RESTART FILE NAME").empty()) {
-    platform->linAlg->rescale(0.0, XLEN, mesh->o_x, platform->comm.mpiComm());
-    platform->linAlg->rescale(0.0, YLEN, mesh->o_y, platform->comm.mpiComm());
-    platform->linAlg->rescale(0.0, ZLEN, mesh->o_z, platform->comm.mpiComm());
+  // The .re2 box is the unit cube: scale it to the domain on every start. A restart file usually holds no
+  // coordinates (only the first output file does), so the mesh would otherwise stay the unit cube; if it
+  // does hold them, this maps [0, xlen] onto itself. Everything below that uses coordinates (initial
+  // condition, filter width and wall distance, the sponge and the column points) comes after this.
+  platform->linAlg->rescale(0.0, XLEN, mesh->o_x, platform->comm.mpiComm());
+  platform->linAlg->rescale(0.0, YLEN, mesh->o_y, platform->comm.mpiComm());
+  platform->linAlg->rescale(0.0, ZLEN, mesh->o_z, platform->comm.mpiComm());
+  {
+    auto ext = [&](auto &o) {
+      return std::pair{platform->linAlg->min(mesh->Nlocal, o, platform->comm.mpiComm()),
+                       platform->linAlg->max(mesh->Nlocal, o, platform->comm.mpiComm())};
+    };
+    const auto [xa, xb] = ext(mesh->o_x);
+    const auto [ya, yb] = ext(mesh->o_y);
+    const auto [za, zb] = ext(mesh->o_z);
+    if (platform->comm.mpiRank() == 0) {
+      printf("ABL: mesh extents x [%g, %g] y [%g, %g] z [%g, %g] (lref units)\n", xa, xb, ya, yb, za, zb);
+    }
+  }
 
+  if (platform->options.getArgs("RESTART FILE NAME").empty()) {
     auto [x, y, z] = mesh->xyzHost();
     std::vector<dfloat> U(mesh->dim * nrs->fieldOffset, 0.0);
     std::vector<dfloat> T(mesh->Nlocal);
     for (int n = 0; n < mesh->Nlocal; n++) {
       const double zDim = y[n] * LREF;
       double temp = thetaInit(zDim) / TREF - 1;
-      if (zDim <= THETA_PERT_H && THETA_PERT != 0) {
+      if (THETA_PERT != 0 && THETA_PERT_MODE == "sin" && zDim <= THETA_PERT_H) {
         const auto alpha = THETA_PERT_KX * 2 * M_PI / XLEN;
         const auto beta = THETA_PERT_KZ * 2 * M_PI / ZLEN;
         temp += THETA_PERT / TREF * sin(alpha * x[n]) * sin(beta * z[n]);
       }
+      if (THETA_PERT != 0 && THETA_PERT_MODE == "random" && zDim < THETA_PERT_H) {
+        temp += THETA_PERT / TREF * gaussianAt(x[n], y[n], z[n], THETA_PERT_SEED);
+      }
       U[n + 0 * nrs->fieldOffset] = UGX / UREF;
       U[n + 2 * nrs->fieldOffset] = UGZ / UREF;
       if (FORCING_HEIGHT > 0) forcingTarget(U[n + 0 * nrs->fieldOffset], U[n + 2 * nrs->fieldOffset]);
+      if (PERTURB_VEL) {
+        // Kynema ABLFieldInit (its x east, y north, z up): u += ufac damp z cos(a y), v += vfac damp z cos(b x)
+        const double h = PERTURB_REF_H, zl = zDim / h, damp = std::exp(-0.5 * zl * zl);
+        const double a = PERTURB_PERIODS[0] * 2 * M_PI / (ZLEN * LREF), b = PERTURB_PERIODS[1] * 2 * M_PI / (XLEN * LREF);
+        const double ufac = PERTURB_DELTA[0] * std::exp(0.5) / h, vfac = PERTURB_DELTA[1] * std::exp(0.5) / h;
+        U[n + 0 * nrs->fieldOffset] += ufac * damp * zDim * std::cos(a * z[n] * LREF) / UREF;
+        U[n + 2 * nrs->fieldOffset] += vfac * damp * zDim * std::cos(b * x[n] * LREF) / UREF;
+      }
       T[n] = temp;
     }
     nrs->scalar->o_U.copyFrom(U.data(), U.size());
@@ -585,9 +737,10 @@ void UDF_Setup()
       // Beare et al. profile of k (k0 (1 - z/z_top)^exponent below z_top), k_min elsewhere
       std::vector<dfloat> K(mesh->Nlocal);
       const double kmin = TKE_INIT[3] / (UREF * UREF);
+      const double kAbove = (TKE_INIT_VALUE > 0) ? TKE_INIT_VALUE / (UREF * UREF) : kmin;
       for (int n = 0; n < mesh->Nlocal; n++) {
         const double zDim = y[n] * LREF;
-        double k = kmin;
+        double k = kAbove;
         if (TKE_INIT[1] > 0 && zDim < TKE_INIT[1]) {
           k = std::max(kmin, TKE_INIT[0] / (UREF * UREF) * std::pow(1 - zDim / TKE_INIT[1], TKE_INIT[2]));
         }
@@ -641,6 +794,232 @@ void UDF_Setup()
   }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Kynema-style statistics: abl_stats.dat (time series, every stats_interval steps) and abl_profiles.dat
+// (plane-averaged profiles, every profile_interval s). Kynema axes in the output: x/U east, y/V north, z/W up.
+// zi: Kynema's ABLStats::compute_zi, the height of the largest dtheta/dz in each column (here each column of
+// GLL nodes, nodes only), averaged over the plane (GLL weights); zi_mean is the same for the plane-averaged
+// profile. Second moments are resolved (<ab> - <a><b>, as Kynema's "_r"); the SGS stresses and heat flux
+// are separate columns.
+static constexpr int NSTAT = 20;
+
+static double windDir(double ue, double un) // meteorological: where the wind comes from [deg]
+{
+  double d = 270.0 - std::atan2(un, ue) * 180 / M_PI;
+  d = std::fmod(d, 360.0);
+  return d < 0 ? d + 360 : d;
+}
+
+static double columnZi(const std::vector<dfloat> &grad)
+{
+  auto mesh = nrs->meshV;
+  const int Nq = mesh->Nq;
+  static std::vector<int> col;
+  static std::vector<double> colW;
+  static int ncol = 0, ok = 1;
+  static std::vector<dfloat> y;
+  if (col.empty()) {
+    auto [x, yy, z] = mesh->xyzHost();
+    y = yy;
+    ncol = NUMBER_ELEMENTS_X * Nq * NUMBER_ELEMENTS_Z * Nq;
+    col.assign(mesh->Nlocal, -1);
+    colW.assign(ncol, 0.0);
+    const double tol = 1e-8 * std::max(XLEN, ZLEN);
+    for (dlong e = 0; e < mesh->Nelements; e++) {
+      const long long eg = nek::localElementIdToGlobal(e);
+      const int ex = eg % NUMBER_ELEMENTS_X, ez = eg / (NUMBER_ELEMENTS_X * NUMBER_ELEMENTS_Y);
+      for (int k = 0; k < Nq; k++) {
+        for (int j = 0; j < Nq; j++) {
+          for (int i = 0; i < Nq; i++) {
+            const dlong n = e * mesh->Np + i + Nq * (j + Nq * k), n0 = e * mesh->Np + i + Nq * Nq * k;
+            // a box element with r along x, s along y, t along z (make_case.py)
+            if (std::abs(x[n] - x[n0]) > tol || std::abs(z[n] - z[n0]) > tol) ok = 0;
+            const int c = (ex * Nq + i) + NUMBER_ELEMENTS_X * Nq * (ez * Nq + k);
+            col[n] = c;
+            if (j == 0) colW[c] = mesh->gllw[i] * mesh->gllw[k];
+          }
+        }
+      }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, platform->comm.mpiComm());
+    MPI_Allreduce(MPI_IN_PLACE, colW.data(), ncol, MPI_DOUBLE, MPI_MAX, platform->comm.mpiComm());
+    if (!ok && platform->comm.mpiRank() == 0) printf("ABL: WARNING mesh is not a genbox-ordered box: no column zi\n");
+  }
+  if (!ok) return -1;
+  std::vector<double> gmax(ncol, -1e300), hloc(ncol, -1e300);
+  for (dlong n = 0; n < mesh->Nlocal; n++) {
+    const int c = col[n];
+    if (grad[n] > gmax[c]) {
+      gmax[c] = grad[n];
+      hloc[c] = y[n];
+    }
+  }
+  std::vector<double> gglob(gmax);
+  MPI_Allreduce(MPI_IN_PLACE, gglob.data(), ncol, MPI_DOUBLE, MPI_MAX, platform->comm.mpiComm());
+  for (int c = 0; c < ncol; c++) {
+    if (gmax[c] < gglob[c]) hloc[c] = -1e300;
+  }
+  MPI_Allreduce(MPI_IN_PLACE, hloc.data(), ncol, MPI_DOUBLE, MPI_MAX, platform->comm.mpiComm());
+  double sw = 0, sh = 0;
+  for (int c = 0; c < ncol; c++) {
+    sw += colW[c];
+    sh += colW[c] * hloc[c];
+  }
+  return sh / sw * LREF;
+}
+
+static void ablStatistics(double time, int tstep, double uT, double thT, double rLength)
+{
+  auto mesh = nrs->meshV;
+  const double tDim = time * tREF;
+  const bool doSeries = STATS_INTERVAL > 0 && tstep % STATS_INTERVAL == 0;
+  const bool doProfile = PROFILE_INTERVAL > 0 && tDim >= nextProfile;
+  if (!doSeries && !doProfile) return;
+
+  dfloat mueLam = 0, condLam = 0;
+  platform->options.getArgs("FLUID VISCOSITY", mueLam);
+  platform->options.getArgs("SCALAR00 DIFFUSIONCOEFF", condLam);
+
+  poolDeviceMemory<dfloat> o_stat(NSTAT * nrs->fieldOffset);
+  std::vector<dfloat> grad;
+  {
+    poolDeviceMemory<dfloat> o_work(3 * nrs->fieldOffset), o_grad(3 * nrs->fieldOffset);
+    auto o_temp = nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[0], nrs->fieldOffset);
+    for (int i = 0; i < 3; i++) o_work.copyFrom(o_temp, nrs->fieldOffset, i * nrs->fieldOffset);
+    vecGradY(mesh->Nelements, mesh->o_vgeo, mesh->o_D, nrs->fieldOffset, mesh->o_invAJw, o_work, o_grad);
+    nrs->qqt->startFinish("+", o_grad, nrs->fieldOffset);
+    auto o_S = nrs->strainRate();
+    const int hasK = (kIndex >= 0) ? 1 : 0;
+    auto o_k = nrs->scalar->o_S.slice(nrs->scalar->fieldOffsetScan[hasK ? kIndex : 0], nrs->fieldOffset);
+    ablStatsFields(mesh->Nlocal,
+                   nrs->fieldOffset,
+                   mueLam,
+                   condLam,
+                   hasK,
+                   nrs->scalar->o_U,
+                   o_temp,
+                   o_k,
+                   nrs->fluid->o_diffusionCoeff(),
+                   nrs->scalar->o_diffusionCoeff("temperature"),
+                   o_S,
+                   o_grad,
+                   o_stat);
+    if (doSeries) {
+      grad.resize(mesh->Nlocal);
+      o_grad.copyTo(grad, mesh->Nlocal);
+    }
+  }
+  const double zi = doSeries ? columnZi(grad) : 0;
+  planarAvg(mesh, "xz", NUMBER_ELEMENTS_X, NUMBER_ELEMENTS_Y, NUMBER_ELEMENTS_Z, NSTAT, nrs->fieldOffset, o_stat);
+
+  // dimensional profile quantities at np heights from the plane averages f (field-major)
+  const double U = UREF, T = TREF;
+  auto quantities = [&](const std::vector<dfloat> &f, int np, int i) {
+    auto F = [&](int k) { return static_cast<double>(f[k * np + i]); };
+    const double u = F(0), v = F(1), w = F(2), t = F(3);
+    // z U V W theta uu vv ww uv uw vw uT vT wT thth k nu_t tau_uw_sgs tau_vw_sgs q_sgs dtheta/dz
+    return std::vector<double>{
+        u * U, w * U, v * U, (1 + t) * T,
+        (F(4) - u * u) * U * U, (F(6) - w * w) * U * U, (F(5) - v * v) * U * U,
+        (F(9) - u * w) * U * U, (F(7) - u * v) * U * U, (F(8) - v * w) * U * U,
+        (F(18) - u * t) * U * T, (F(19) - w * t) * U * T, (F(10) - v * t) * U * T, (F(11) - t * t) * T * T,
+        F(12) * U * U, F(13) * U * LREF, F(14) * U * U, F(15) * U * U, F(16) * U * T, F(17) * T / LREF};
+  };
+
+  if (doProfile) {
+    static pointInterpolation_t *ip = nullptr;
+    static std::vector<dfloat> yp;
+    if (yp.empty()) {
+      std::vector<double> h;
+      const int np = 2 * NUMBER_ELEMENTS_Y * mesh->N + 1;
+      for (int i = 0; i < np; i++) h.push_back(YLEN * i / (np - 1));
+      for (double z : STATS_HEIGHTS) h.push_back(z / LREF);
+      h.push_back(STATS_HUB / LREF);
+      std::sort(h.begin(), h.end());
+      for (double z : h) {
+        if (yp.empty() || z - yp.back() > 1e-9) yp.push_back(z);
+      }
+    }
+    const auto f = columnValues(ip, yp, NSTAT, o_stat);
+    if (platform->comm.mpiRank() == 0) {
+      const char *fname = "abl_profiles.dat";
+      FILE *fp = fopen(fname, "r");
+      const bool fresh = (fp == nullptr);
+      if (fp) fclose(fp);
+      fp = fopen(fname, "a");
+      if (fp) {
+        if (fresh) {
+          fprintf(fp, "# plane-averaged profiles (Kynema axes: U east, V north, W up); resolved second moments;\n"
+                      "# columns: z[m] U V W[m/s] theta[K] uu vv ww uv uw vw[m2/s2] uT vT wT[K m/s] thth[K2] k[m2/s2] "
+                      "nu_t[m2/s] tau_uw_sgs tau_vw_sgs[m2/s2] q_sgs[K m/s] dthetadz[K/m]\n");
+        }
+        fprintf(fp, "# t = %.6f s step %d n %zu\n", tDim, tstep, yp.size());
+        for (size_t i = 0; i < yp.size(); i++) {
+          const auto q = quantities(f, yp.size(), i);
+          fprintf(fp, "%.4f", yp[i] * LREF);
+          for (double v : q) fprintf(fp, " %.7e", v);
+          fprintf(fp, "\n");
+        }
+        fclose(fp);
+      }
+    }
+    while (nextProfile <= tDim) nextProfile += PROFILE_INTERVAL;
+  }
+
+  if (doSeries) {
+    static pointInterpolation_t *ip = nullptr;
+    static std::vector<dfloat> yp;
+    static std::vector<double> profZ;
+    if (yp.empty()) {
+      yp.push_back(STATS_HUB / LREF);
+      yp.push_back(STATS_HEIGHTS.front() / LREF);
+      yp.push_back(STATS_HEIGHTS.back() / LREF);
+      // profile for zi_mean: the nodes' spacing or finer
+      const int np = 4 * NUMBER_ELEMENTS_Y * mesh->N + 1;
+      for (int i = 0; i < np; i++) yp.push_back(YLEN * i / (np - 1));
+    }
+    const int np = yp.size();
+    const auto f = columnValues(ip, yp, NSTAT, o_stat);
+    if (platform->comm.mpiRank() == 0) {
+      const auto qh = quantities(f, np, 0), ql = quantities(f, np, 1), qu = quantities(f, np, 2);
+      auto speed = [](const std::vector<double> &q) { return std::hypot(q[0], q[1]); };
+      const double sh = speed(qh), sl = speed(ql), su = speed(qu);
+      const double dh = windDir(qh[0], qh[1]), dl = windDir(ql[0], ql[1]), du = windDir(qu[0], qu[1]);
+      double dd = du - dl;
+      dd -= 360 * std::round(dd / 360);
+      const double zl = STATS_HEIGHTS.front(), zu = STATS_HEIGHTS.back();
+      const double tke = 0.5 * (qh[4] + qh[5] + qh[6]);
+      const double tiTke = std::sqrt(2.0 / 3.0 * tke) / std::max(sh, 1e-12);
+      const double tiH = std::sqrt(std::max(0.0, qh[4] + qh[5])) / std::max(sh, 1e-12);
+      int imax = 3;
+      for (int i = 3; i < np; i++) {
+        if (f[17 * np + i] > f[17 * np + imax]) imax = i;
+      }
+      const double ziMean = yp[imax] * LREF;
+      const double Q = -uT * thT * UREF * TREF, ustar = uT * UREF;
+      const double L = (std::abs(rLength) > 1e-12) ? LREF / rLength : 1e30;
+      const double wstar = (Q > 0 && zi > 0) ? std::cbrt(9.81 * Q * zi / TREF) : 0;
+      const double a = UREF * UREF / LREF;
+      const char *fname = "abl_stats.dat";
+      FILE *fs = fopen(fname, "r");
+      const bool fresh = (fs == nullptr);
+      if (fs) fclose(fs);
+      fs = fopen(fname, "a");
+      if (fs) {
+        if (fresh) {
+          fprintf(fs, "# step t[s] ustar[m/s] thetastar[K] Q[K m/s] L[m] wstar[m/s] zi[m] zi_mean[m] U_hub[m/s] "
+                      "dir_hub[deg] TI_TKE_hub TI_horiz_hub k_sgs_hub[m2/s2] alpha veer[deg/m] U_lo U_hi dir_lo dir_hi "
+                      "F_east F_north[m/s2] (hub %g m, lo %g m, hi %g m)\n", STATS_HUB, zl, zu);
+        }
+        fprintf(fs, "%d %.4f %.6e %.6e %.6e %.6e %.6e %.4f %.4f %.6e %.5f %.6e %.6e %.6e %.6e %.6e %.6e %.6e %.5f %.5f "
+                    "%.6e %.6e\n", tstep, tDim, ustar, thT * TREF, Q, L, wstar, zi, ziMean, sh, dh, tiTke, tiH, qh[14],
+                std::log(su / sl) / std::log(zu / zl), dd / (zu - zl), sl, su, dl, du, forceX * a, forceZ * a);
+        fclose(fs);
+      }
+    }
+  }
+}
+
 void UDF_ExecuteStep(double time, int tstep)
 {
   {
@@ -662,6 +1041,7 @@ void UDF_ExecuteStep(double time, int tstep)
   if (nrs->timeStepConverged && time >= startTimeStatistics) avg->run(time);
 
   auto o_avg = planarAverage();
+  if (SPONGE == "rayleigh_mean" || BUOYANCY_REF == "plane_mean") o_meanUW.copyFrom(o_avg, 3 * nrs->fieldOffset);
 
   auto avgUWallValues = [&]() {
     std::vector<int> bIdWall{2};
@@ -716,7 +1096,8 @@ void UDF_ExecuteStep(double time, int tstep)
   if (FORCING_HEIGHT > 0) {
     static pointInterpolation_t *ip = nullptr;
     static std::vector<dfloat> yp{static_cast<dfloat>(FORCING_HEIGHT / LREF)};
-    static double ix = FORCING_IX * LREF / (UREF * UREF), iz = FORCING_IZ * LREF / (UREF * UREF);
+    if (!forcingIntegralSet) initForcingIntegral(time);
+    double &ix = forcingIX, &iz = forcingIZ;
     const auto v = columnValues(ip, yp, 2, o_avg);
     uHub = v[0];
     wHub = v[1];
@@ -738,6 +1119,15 @@ void UDF_ExecuteStep(double time, int tstep)
         fprintf(ff, "%d %.6e %.8e %.8e %.6e %.6e %.8e %.8e\n", tstep, time * tREF, forceX * a, forceZ * a, uHub * UREF,
                 wHub * UREF, ix * a, iz * a);
         fclose(ff);
+      }
+    }
+    // the state a restart from this checkpoint needs (written by the step that writes the checkpoint)
+    if (platform->comm.mpiRank() == 0 && nrs->checkpointStep) {
+      FILE *fs = fopen("abl_forcing_state.dat", "a");
+      if (fs) {
+        const double a = UREF * UREF / LREF;
+        fprintf(fs, "%.12e %.15e %.15e\n", time * tREF, ix * a, iz * a);
+        fclose(fs);
       }
     }
   }
@@ -766,6 +1156,8 @@ void UDF_ExecuteStep(double time, int tstep)
     while (nextThetaProfile <= time * tREF) nextThetaProfile += THETA_PROFILE_INTERVAL;
   }
   o_avg.clear();
+
+  ablStatistics(time, tstep, uT, thT, rLength);
 
   if (platform->comm.mpiRank() == 0) {
     if (tstep % 20 == 0) {

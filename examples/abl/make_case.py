@@ -3,6 +3,8 @@
 and copies of abl.udf and abl.oudf.
 
     python3 make_case.py <preset> <dir> [--key value ...]      overrides of [CASEDATA] / run settings
+                                                               (run: end_time [s], num_steps, checkpoint [an int:
+                                                               steps, a float: s], dt, order, start_from <file>)
     python3 make_case.py --list
 
 The box: x and z horizontal and periodic, y vertical (ground id 2, top id 1); elements numbered x
@@ -32,18 +34,22 @@ PRESETS = {
                       closure="mfev", top_bc="dirichlet", sponge="exp", start_time_statistics=8 * 3600.0),
         run=dict(order=7, cubature=9, end_time=9 * 3600.0, dt="targetCFL=2 + max=2e-2", checkpoint=500,
                  filter="hpfrt + nModes=3 + scalingCoeff=10", nu=1 / 50e6)),
-    # Kynema-SGF neutral (Berg et al. 2020) at about 4x the benchmark spacing (20 m): 2560 x 896 x 2560 m.
+    # Kynema-SGF neutral (Berg et al. 2020, abl_neutral.inp) at about 4x the benchmark spacing (20 m):
+    # 2560 x 896 x 2560 m. M84 with the Beare k profile, f = 1e-4 1/s (rotational period 125663.7 s), Kynema's
+    # perturbations (velocity: dU dV 1 m/s, 4 periods, 50 m; theta: 0.8 K N(0,1) below 50 m).
     "neutral_coarse": dict(
         casedata=dict(lref=100.0, uref=5.0, theta_ref=290.0, xlen=2560.0, ylen=896.0, zlen=2560.0,
                       number_elements_x=18, number_elements_y=7, number_elements_z=18,
-                      ug_x=5.0, ug_z=0.0, latitude=90.0, coriolis_horizontal=0,
+                      ug_x=5.0, ug_z=0.0, latitude=90.0, omega=5.0e-5, coriolis_horizontal=0,
                       theta_heights="0 920", theta_values="290 292.76", theta_top_gradient=0.003,
-                      theta_perturb=0.1, theta_perturb_height=50.0, theta_perturb_kx=8, theta_perturb_kz=5,
+                      theta_perturb=0.8, theta_perturb_height=50.0, theta_perturb_mode="random",
+                      perturb_velocity=1, perturb_ref_height=50.0, perturb_periods="4 4", perturb_delta="1 1",
                       surface_mode="flux", surface_heat_flux=0.0,
                       z0=0.05, z1=10.0, kappa=0.41, beta_m=4.8, beta_h=7.8, gamma_m=16.0, gamma_h=16.0,
-                      closure="smagorinsky", cs=0.135, prandtl_turb=1 / 3, top_bc="slip", sponge="none",
-                      start_time_statistics=1e9),
-        run=dict(order=7, cubature=9, end_time=125000.0, dt="targetCFL=2 + max=5e-2", checkpoint=2000,
+                      closure="m84", tke_initial="0.4 250 3 1e-6", top_bc="slip", sponge="none",
+                      buoyancy_reference="plane_mean", stats_interval=20, profile_interval=50.0, stats_hub_height=90.0,
+                      stats_heights="27 90 153 175 200 250", start_time_statistics=1e9),
+        run=dict(order=7, cubature=9, end_time=125000.0, dt="targetCFL=2 + max=5e-2", checkpoint=5000.0,
                  filter="hpfrt + nModes=1 + scalingCoeff=10", nu=1 / 50e6)),
     # Kynema-SGF unstable (Sullivan & Patton 2011) at about 4x the benchmark spacing (40 m): 5120 x 2160 x 5120 m.
     "unstable_coarse": dict(
@@ -55,25 +61,29 @@ PRESETS = {
                       surface_mode="flux", surface_heat_flux=0.24,
                       z0=0.1, z1=10.0, kappa=0.41, beta_m=4.8, beta_h=7.8, gamma_m=16.0, gamma_h=16.0,
                       closure="smagorinsky", cs=0.135, prandtl_turb=1 / 3, top_bc="slip", sponge="none",
-                      start_time_statistics=1e9),
+                      buoyancy_reference="plane_mean", start_time_statistics=1e9),
         run=dict(order=7, cubature=9, end_time=20000.0, dt="targetCFL=2 + max=2e-2", checkpoint=2000,
                  filter="hpfrt + nModes=1 + scalingCoeff=10", nu=1 / 50e6)),
     # Kynema-SGF convective ABL for the NREL 5MW (convective_abl.inp) at about 4x the benchmark spacing (40 m):
     # 5120 x 1920 x 5120 m (x east, y up, z north). Wind 11.4 m/s at 90 m from 240 deg by the hub-height
-    # controller (no geostrophic wind), Coriolis at 40 deg with the full rotation vector and a 86400 s period
-    # (as the input), M84 SGS TKE.
+    # controller (no geostrophic wind), Coriolis at 40 deg with a 86400 s period and without the 2 Omega cos(lat)
+    # terms (the input's turn_off_vertical_force = True; --coriolis_horizontal 1 for the full rotation vector),
+    # M84 SGS TKE with k = 0.1 m^2/s^2 at the start (Kynema's init_tke default), Kynema's perturbations.
     "nrel5mw_coarse": dict(
         casedata=dict(lref=100.0, uref=10.0, theta_ref=300.0, xlen=5120.0, ylen=1920.0, zlen=5120.0,
                       number_elements_x=18, number_elements_y=7, number_elements_z=18,
-                      ug_x=0.0, ug_z=0.0, latitude=40.0, omega=7.27220521664304e-5, coriolis_horizontal=1,
+                      ug_x=0.0, ug_z=0.0, latitude=40.0, omega=7.27220521664304e-5, coriolis_horizontal=0,
                       theta_heights="0 750 850 2000", theta_values="300 300 308 311.45", theta_top_gradient=0.003,
-                      theta_perturb=0.8, theta_perturb_height=50.0, theta_perturb_kx=8, theta_perturb_kz=5,
+                      theta_perturb=0.8, theta_perturb_height=50.0, theta_perturb_mode="random",
+                      perturb_velocity=1, perturb_ref_height=50.0, perturb_periods="4 4", perturb_delta="1 1",
                       surface_mode="flux", surface_heat_flux=0.005,
                       z0=0.01, z1=5.0, kappa=0.41, beta_m=4.8, beta_h=7.8, gamma_m=16.0, gamma_h=16.0,
-                      closure="m84", tke_initial="0.4 250 3 1e-6", top_bc="slip", sponge="none",
+                      closure="m84", tke_initial="0.4 0 3 1e-6", tke_initial_value=0.1, top_bc="slip",
+                      sponge="none",
                       forcing_height=90.0, forcing_speed=11.4, forcing_direction=240.0, forcing_tau=300.0,
-                      theta_profile_interval=1000.0, start_time_statistics=1e9),
-        run=dict(order=7, cubature=9, end_time=20000.0, dt="targetCFL=2 + max=5e-2", checkpoint=2000,
+                      theta_profile_interval=1000.0, buoyancy_reference="plane_mean", stats_interval=20, profile_interval=50.0,
+                      stats_heights="27 90 153", start_time_statistics=1e9),
+        run=dict(order=7, cubature=9, end_time=20000.0, dt="targetCFL=2 + max=1e-1", checkpoint=1000.0,
                  filter="hpfrt + nModes=1 + scalingCoeff=10", nu=1 / 50e6)),
 }
 
@@ -135,15 +145,23 @@ def write_par(path, cd, run):
     with open(path, "w") as f:
         f.write("userSections = CASEDATA\n\n[GENERAL]\n")
         f.write("polynomialOrder = %d\ncubaturePolynomialOrder = %d\n\n" % (run["order"], run["cubature"]))
+        if run.get("start_from"):   # restart (scripts usually edit this line of an existing .par instead)
+            f.write("startFrom = \"%s\"\n" % run["start_from"])
         f.write("stopAt = %s\n" % ("numSteps" if run.get("num_steps") else "endTime"))
         if run.get("num_steps"):
             f.write("numSteps = %d\n" % run["num_steps"])
         else:
             f.write("endTime = %.10g # %.0f s\n" % (run["end_time"] * cd["uref"] / cd["lref"], run["end_time"]))
-        f.write("\ndt = %s\ntimeStepper = tombo2\n\ncheckpointInterval = %d\n\n%s\nscalars = TEMPERATURE%s\n\n"
-                % (run["dt"], run["checkpoint"], reg, ", K" if closure == "m84" else ""))
+        # checkpoint: an int is steps, a float is simulated seconds (written in lref/uref units)
+        if isinstance(run["checkpoint"], float):
+            ck = "checkpointControl = simulationTime\ncheckpointInterval = %.10g # %.0f s\n" % (
+                run["checkpoint"] * cd["uref"] / cd["lref"], run["checkpoint"])
+        else:
+            ck = "checkpointInterval = %d\n" % run["checkpoint"]
+        f.write("\ndt = %s\ntimeStepper = tombo2\n\n%scheckpointPrecision = 64\n\n%s\nscalars = TEMPERATURE%s\n\n"
+                % (run["dt"], ck, reg, ", K" if closure == "m84" else ""))
         f.write("[PROBLEMTYPE]\nequation = navierStokes%s\n\n" % variable)
-        f.write("[FLUID PRESSURE]\nsolver = cg+flexible\nresidualTol = 1e-04\npreconditioner = multigrid\n"
+        f.write("[FLUID PRESSURE]\nsolver = cg+flexible\nresidualTol = %s\npreconditioner = multigrid\n" % run.get("p_tol", "1e-04") +
                 "smootherType = JAC+Chebyshev\n\n")
         f.write("[FLUID VELOCITY]\nboundaryTypeMap = %s, zeroDirichletN/udfNeumann\nresidualTol = 1e-06\n"
                 "rho = 1.0\nviscosity = %.10g\n\n" % (VELOCITY_TOP[cd["top_bc"]], run["nu"]))
@@ -172,7 +190,7 @@ def main():
     cd, run = dict(p["casedata"]), dict(p["run"])
     for key, val in zip(rest[0::2], rest[1::2]):
         key = key.lstrip("-")
-        target = run if key in run or key in ("num_steps",) else cd
+        target = run if key in run or key in ("num_steps", "start_from", "p_tol") else cd
         old = target.get(key)
         target[key] = int(val) if key == "num_steps" else (type(old)(val) if old is not None and not isinstance(old, str) else val)
     os.makedirs(o.dir, exist_ok=True)

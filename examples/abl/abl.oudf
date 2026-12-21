@@ -2,7 +2,9 @@
 // with the geostrophic wind (Ug, Wg) in place of the large-scale pressure gradient, the horizontal-
 // rotation terms (p_bcor; p_coriolisMode 1: -2 Omega x u with Omega along north (z) and up (y);
 // -1: the form of examples/gabls1, kept to reproduce runs made with it), Boussinesq buoyancy on
-// temp = theta/theta_ref - 1, a sponge relaxing the velocity to the geostrophic wind near the top,
+// temp = theta/theta_ref - 1, a sponge relaxing the velocity to the geostrophic wind near the top (or, with
+// p_spongeMode 3, the fluctuations to the plane averages MEAN (u, w) and v to 0; MEAN holds the plane averages
+// of u, w and temp),
 // the uniform driving force (FX, FZ) of the hub-height wind controller, minus the divergence of the
 // mean-field (MFEV) stress.
 @kernel void ablForcing(const dlong Ntotal,
@@ -13,6 +15,7 @@
                         @ restrict const dfloat *divTAU,
                         const dfloat FX,
                         const dfloat FZ,
+                        @ restrict const dfloat *MEAN,
                         @ restrict dfloat *OUT)
 {
   for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
@@ -26,7 +29,7 @@
       dfloat fac = 0;
 #if p_spongeMode == 1
       fac = exp(-p_spongeCoef * (p_YLEN - y));
-#elif p_spongeMode == 2
+#elif p_spongeMode == 2 || p_spongeMode == 3
       if (y > p_spongeStart) {
         const dfloat s = sin(1.5707963267948966 * (y - p_spongeStart) / (p_YLEN - p_spongeStart));
         fac = p_spongeRate * s * s;
@@ -41,9 +44,24 @@
       cy = p_bcor * w;
       cz = -p_bcor * v;
 #endif
-      OUT[n + 0 * offset] = p_fcor * (w - p_UgZ) + cx + (p_UgX - u) * fac + FX - divTAU[n + 0 * offset];
-      OUT[n + 1 * offset] = cy + temp * p_gacc;
-      OUT[n + 2 * offset] = -p_fcor * (u - p_UgX) + cz + (p_UgZ - w) * fac + FZ - divTAU[n + 1 * offset];
+#if p_spongeMode == 3
+      // relax the fluctuations only: toward the plane averages (u, w) and v = 0
+      const dfloat uTarget = MEAN[n + 0 * offset], wTarget = MEAN[n + 1 * offset];
+      const dfloat vDamp = -v * fac;
+#else
+      const dfloat uTarget = p_UgX, wTarget = p_UgZ;
+      const dfloat vDamp = 0;
+#endif
+      OUT[n + 0 * offset] = p_fcor * (w - p_UgZ) + cx + (uTarget - u) * fac + FX - divTAU[n + 0 * offset];
+#if p_buoyancyPlaneMean
+      // buoyancy of the departure from the plane average: the plane-averaged part is hydrostatic (balanced
+      // by the mean pressure in a horizontally periodic box) and only loads the pressure solve
+      const dfloat tempB = temp - MEAN[n + 2 * offset];
+#else
+      const dfloat tempB = temp;
+#endif
+      OUT[n + 1 * offset] = cy + tempB * p_gacc + vDamp;
+      OUT[n + 2 * offset] = -p_fcor * (u - p_UgX) + cz + (wTarget - w) * fac + FZ - divTAU[n + 1 * offset];
     }
   }
 }
@@ -344,5 +362,55 @@
       }
       @barrier();
     } // k-loop
+  }
+}
+
+// Fields for the Kynema-style statistics (planar-averaged afterwards); x east, y up, z north:
+//   0 u  1 v  2 w  3 temp  4 uu  5 vv  6 ww  7 uv  8 vw  9 uw  10 v temp  11 temp temp  12 k (0 without K)
+//   13 nu_t  14 -2 nu_t S_xy  15 -2 nu_t S_yz  16 -kappa_t dtemp/dy  17 dtemp/dy  18 u temp  19 w temp
+@kernel void ablStatsFields(const dlong Ntotal,
+                            const dlong offset,
+                            const dfloat mueLam,
+                            const dfloat condLam,
+                            const int hasK,
+                            @ restrict const dfloat *U,
+                            @ restrict const dfloat *TEMP,
+                            @ restrict const dfloat *K,
+                            @ restrict const dfloat *MUE,
+                            @ restrict const dfloat *COND,
+                            @ restrict const dfloat *SO,
+                            @ restrict const dfloat *DTDY,
+                            @ restrict dfloat *OUT)
+{
+  for (dlong n = 0; n < Ntotal; ++n; @tile(p_blockSize, @outer, @inner)) {
+    if (n < Ntotal) {
+      const dfloat u = U[n + 0 * offset];
+      const dfloat v = U[n + 1 * offset];
+      const dfloat w = U[n + 2 * offset];
+      const dfloat t = TEMP[n];
+      const dfloat nut = MUE[n] - mueLam;
+      const dfloat kt = COND[n] - condLam;
+      const dfloat dtdy = DTDY[n];
+      OUT[n + 0 * offset] = u;
+      OUT[n + 1 * offset] = v;
+      OUT[n + 2 * offset] = w;
+      OUT[n + 3 * offset] = t;
+      OUT[n + 4 * offset] = u * u;
+      OUT[n + 5 * offset] = v * v;
+      OUT[n + 6 * offset] = w * w;
+      OUT[n + 7 * offset] = u * v;
+      OUT[n + 8 * offset] = v * w;
+      OUT[n + 9 * offset] = u * w;
+      OUT[n + 10 * offset] = v * t;
+      OUT[n + 11 * offset] = t * t;
+      OUT[n + 12 * offset] = hasK ? K[n] : 0;
+      OUT[n + 13 * offset] = nut;
+      OUT[n + 14 * offset] = -2 * nut * SO[n + 1 * offset];
+      OUT[n + 15 * offset] = -2 * nut * SO[n + 4 * offset];
+      OUT[n + 16 * offset] = -kt * dtdy;
+      OUT[n + 17 * offset] = dtdy;
+      OUT[n + 18 * offset] = u * t;
+      OUT[n + 19 * offset] = w * t;
+    }
   }
 }
