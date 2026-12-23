@@ -31,6 +31,9 @@
 //   surface_theta surface_cooling_rate       [K, K/h]  (cooling)
 //   surface_heat_flux                        [K m/s]   (flux; > 0 heats the air)
 //   z0 z1 kappa beta_m beta_h gamma_m gamma_h  [0.1 m, 1 m, 0.4, 4.8, 7.8, 16, 16]
+//   wall_sample_height                       [0] m above the ground nodes: the wall model takes the plane-averaged
+//                                            wind and temperature there, at the height z1 + wall_sample_height (as
+//                                            dg4est's abl_wall_sample_height); 0: at the ground nodes, for z1
 //   closure                                  mfev | smagorinsky | none
 //   cs prandtl_turb                          [0.135, 1/3] (smagorinsky)
 //   top_bc                                   dirichlet (geostrophic wind) | slip   (make_case.py: boundaryTypeMap)
@@ -63,6 +66,10 @@
 //   stats_heights                            ["27 90 153"] m, added to the profile heights; the time series reports
 //                                            hub (stats_hub_height [forcing_height or 90]) and shear/veer between the
 //                                            first and last of these
+//   output_planes_x output_planes_z          lists of x (east), z (north) [m]: planes written every
+//   output_plane_interval                    [0: off] s, from output_start_time to output_end_time [0, 1e30] s
+//   output_volume                            [0] 1: one volume snapshot, at the first step of the planes
+//                                            (files: "Files for dg4est" below, README.md)
 // Restarts: the controller integral is written with every checkpoint to abl_forcing_state.dat (t[s], integral
 // east, north [m/s^2]) and read back on a restart (the line whose time matches the restart time); the
 // forcing_integral_x/_z keys are only the fallback when no line matches.
@@ -70,6 +77,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <unistd.h>
 #include <numeric>
 #include <sstream>
 
@@ -109,11 +118,15 @@ static double TKE_INIT_VALUE = -1;
 static int STATS_INTERVAL = 20;
 static double PROFILE_INTERVAL = 0, nextProfile = 0, STATS_HUB = -1;
 static std::vector<double> STATS_HEIGHTS{27, 90, 153};
+static std::vector<double> PLANES_X, PLANES_Z;
+static double PLANE_INTERVAL = 0, OUTPUT_START = 0, OUTPUT_END = 1e30;
+static int OUTPUT_VOLUME = 0;
 static int kIndex = -1;
 static occa::memory o_delta, o_srcK, o_implK;
 
 // derived, nondimensional
 static double T0S, SCOOLRATE, ZWALL, QSN;
+static double WALL_SAMPLE = 0, ZMO, ZMO_DIM; // wall model height z1 + wall_sample_height (nondim, m)
 static dfloat maxDt0 = -1;
 
 #ifdef __okl__
@@ -130,19 +143,29 @@ void udfDirichlet(bcData *bc)
 void udfNeumann(bcData *bc)
 {
   if (isField("fluid velocity")) {
-    const dfloat invMagUWall = 1 / bc->usrwrk[1];
     const dfloat uTau = bc->usrwrk[3];
 
+#if p_wallSampled
+    // wall model above the ground: uniform, along the sampled plane-averaged wind (the ground nodes' mean
+    // wind can vanish, before there is turbulence)
+    bc->tr1 = -(bc->usrwrk[5] * bc->t1x + bc->usrwrk[6] * bc->t1z) * uTau * uTau;
+    bc->tr2 = -(bc->usrwrk[5] * bc->t2x + bc->usrwrk[6] * bc->t2z) * uTau * uTau;
+#else
+    const dfloat invMagUWall = 1 / bc->usrwrk[1];
     const dfloat ut1x = bc->uxFluid * bc->t1x + bc->uyFluid * bc->t1y + bc->uzFluid * bc->t1z;
     const dfloat ut2x = bc->uxFluid * bc->t2x + bc->uyFluid * bc->t2y + bc->uzFluid * bc->t2z;
 
     bc->tr1 = -ut1x * invMagUWall * uTau * uTau;
     bc->tr2 = -ut2x * invMagUWall * uTau * uTau;
+#endif
   } else if (isField("scalar temperature")) {
     bc->fluxScalar = p_cond * p_TsGrad;
     if (bc->id == 2) {
 #if p_surfaceFlux
       bc->fluxScalar = p_qs;
+#elif p_wallSampled
+      // wall model above the ground: uniform (the ground nodes' mean temperature difference can vanish)
+      bc->fluxScalar = -bc->usrwrk[3] * bc->usrwrk[4];
 #else
       // surface flux -u_tau theta_tau, distributed by the local over the mean temperature difference
       const dfloat thts = bc->usrwrk[0];
@@ -191,10 +214,10 @@ static void stableClosedForm(double uWall, double tempWall, double &uTau, double
 {
   const auto tol = 1e-8;
   const auto brat = BETAH / BETAM;
-  const auto z1z0 = Z1 / Z0;
+  const auto z1z0 = ZMO_DIM / Z0;
   const auto UmN = KAPPA * uWall / log(z1z0);
   const auto ThN = KAPPA * tempWall / log(z1z0);
-  const auto RiBulk = tempWall * ZWALL * GACC / uWall / uWall;
+  const auto RiBulk = tempWall * ZMO * GACC / uWall / uWall;
   const auto RiCrit = RiBulk * BETAM * BETAM / BETAH;
 
   uTau = 0;
@@ -214,7 +237,7 @@ static void stableClosedForm(double uWall, double tempWall, double &uTau, double
     const auto utau1 = (0.5 * (2 * brat - 1) * UmN / (brat - 1)) * (1 - std::sqrt(Det) / (2 * brat - 1));
     auto thetau1 = 0.0;
     if (RiBulk > tol) {
-      const auto scale = 1 / BETAM / KAPPA / GACC / ZWALL;
+      const auto scale = 1 / BETAM / KAPPA / GACC / ZMO;
       thetau1 = scale * utau1 * (KAPPA * uWall - utau1 * log(z1z0));
     }
     if (utau1 >= 0 && thetau1 >= 0) {
@@ -224,8 +247,8 @@ static void stableClosedForm(double uWall, double tempWall, double &uTau, double
   }
 }
 
-// u_tau, theta_tau (nondim; theta_tau > 0 stable) from the wind speed uWall at z1 and either the
-// temperature difference dTemp = temp(z1) - temp_surface (cooling mode) or the surface flux qs.
+// u_tau, theta_tau (nondim; theta_tau > 0 stable) from the wind speed uWall at ZMO and either the
+// temperature difference dTemp = temp(ZMO) - temp_surface (cooling mode) or the surface flux qs.
 static void wallModel(double uWall, double dTemp, double &uTau, double &thetaTau)
 {
   const bool flux = (SURFACE_MODE == "flux");
@@ -233,12 +256,12 @@ static void wallModel(double uWall, double dTemp, double &uTau, double &thetaTau
     stableClosedForm(uWall, dTemp, uTau, thetaTau);
     return;
   }
-  const double lnz = std::log(Z1 / Z0);
+  const double lnz = std::log(ZMO_DIM / Z0);
   uTau = KAPPA * uWall / lnz;
   thetaTau = flux ? -QSN / std::max(uTau, 1e-12) : KAPPA * dTemp / lnz;
   for (int it = 0; it < 100; it++) {
     const double invL = (uTau > 0) ? KAPPA * GACC * thetaTau / (uTau * uTau) : 0;
-    double zeta = ZWALL * invL;
+    double zeta = ZMO * invL;
     zeta = std::max(-50.0, std::min(zeta, 10.0));
     const double uNew = KAPPA * uWall / std::max(lnz - psiM(zeta), 1e-3);
     const double tNew = flux ? -QSN / std::max(uNew, 1e-12) : KAPPA * dTemp / std::max(lnz - psiH(zeta), 1e-3);
@@ -456,6 +479,8 @@ void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
   tREF = LREF / UREF;
   SCOOLRATE = SCR * tREF / TREF / 3600;
   ZWALL = Z1 / LREF;
+  ZMO_DIM = Z1 + WALL_SAMPLE;
+  ZMO = ZMO_DIM / LREF;
   QSN = QS / (UREF * TREF);
 
   kernelInfo.define("p_fcor") = 2 * OMEGA * LREF / UREF * sin(LAT * M_PI / 180);
@@ -474,6 +499,7 @@ void UDF_LoadKernels(deviceKernelProperties &kernelInfo)
   kernelInfo.define("p_UgZ") = UGZ / UREF;
   kernelInfo.define("p_surfaceFlux") = (SURFACE_MODE == "flux") ? 1 : 0;
   kernelInfo.define("p_qs") = QSN;
+  kernelInfo.define("p_wallSampled") = (WALL_SAMPLE > 0) ? 1 : 0;
   kernelInfo.define("p_buoyancyPlaneMean") = (BUOYANCY_REF == "plane_mean") ? 1 : 0;
   kernelInfo.define("p_spongeMode") = (SPONGE == "exp") ? 1 : (SPONGE == "rayleigh") ? 2 : (SPONGE == "rayleigh_mean") ? 3 : 0;
   kernelInfo.define("p_spongeCoef") = YLEN;
@@ -514,6 +540,8 @@ void UDF_Setup0(MPI_Comm comm, setupAide &options)
   get("surface_heat_flux", QS);
   get("z0", Z0);
   get("z1", Z1);
+  get("wall_sample_height", WALL_SAMPLE);
+  nekrsCheck(WALL_SAMPLE < 0 || WALL_SAMPLE >= YLEN, MPI_COMM_SELF, EXIT_FAILURE, "%s\n", "wall_sample_height: 0 or a height inside the domain [m]");
   get("kappa", KAPPA);
   get("beta_m", BETAM);
   get("beta_h", BETAH);
@@ -537,6 +565,12 @@ void UDF_Setup0(MPI_Comm comm, setupAide &options)
   get("forcing_integral_x", FORCING_IX);
   get("forcing_integral_z", FORCING_IZ);
   get("theta_profile_interval", THETA_PROFILE_INTERVAL);
+  if (par->extract("casedata", "output_planes_x", s)) PLANES_X = parseList(s);
+  if (par->extract("casedata", "output_planes_z", s)) PLANES_Z = parseList(s);
+  get("output_plane_interval", PLANE_INTERVAL);
+  get("output_start_time", OUTPUT_START);
+  get("output_end_time", OUTPUT_END);
+  get("output_volume", OUTPUT_VOLUME);
   get("theta_perturb_mode", THETA_PERT_MODE);
   get("buoyancy_reference", BUOYANCY_REF);
   nekrsCheck(BUOYANCY_REF != "constant" && BUOYANCY_REF != "plane_mean", MPI_COMM_SELF, EXIT_FAILURE, "%s\n",
@@ -656,7 +690,7 @@ void UDF_Setup()
   platform->linAlg->fill(o_divTau.size(), 0.0, o_divTau);
   o_meanUW.resize(3 * nrs->fieldOffset);
   platform->linAlg->fill(o_meanUW.size(), 0.0, o_meanUW);
-  platform->app->bc->o_usrwrk.resize(5);
+  platform->app->bc->o_usrwrk.resize(7);
   nrs->userSource = &userSource;
 
   platform->options.setArgs("VERBOSE SOLVER INFO", "TRUE");
@@ -789,8 +823,8 @@ void UDF_Setup()
   }
 
   if (platform->comm.mpiRank() == 0) {
-    printf("ABL: closure %s, surface %s, sponge %s, f %g 1/s, Ug (%g, %g) m/s, z0 %g m, z1 %g m\n",
-           CLOSURE.c_str(), SURFACE_MODE.c_str(), SPONGE.c_str(), 2 * OMEGA * sin(LAT * M_PI / 180), UGX, UGZ, Z0, Z1);
+    printf("ABL: closure %s, surface %s, sponge %s, f %g 1/s, Ug (%g, %g) m/s, z0 %g m, z1 %g m, wall model height %g m\n",
+           CLOSURE.c_str(), SURFACE_MODE.c_str(), SPONGE.c_str(), 2 * OMEGA * sin(LAT * M_PI / 180), UGX, UGZ, Z0, Z1, ZMO_DIM);
   }
 }
 
@@ -1020,6 +1054,264 @@ static void ablStatistics(double time, int tstep, double uT, double thT, double 
   }
 }
 
+// ---------------------------------------------------------------------------------------------------
+// Files for dg4est (read by WAKE3D: precursor_volume_file, precursor_plane_files): abl_volume.bin and
+// abl_plane_{x,z}<i>.bin, in SI units and the axes x east, y north, z up. Little endian:
+//   4096 bytes   text header ("NEKABL 1", then "key value" lines), padded with blanks
+//   double       xyz[cells * nodesPerCell * 3]     whole elements: (N+1)^2 or (N+1)^3 GLL nodes each,
+//                                                  lexicographic, right-handed
+//   double       heights[profile]                  of the plane-averaged theta
+//   records:     double time, double theta[profile], float data[cells * nodesPerCell * 6]:
+//                u v w [m/s] (east, north, up), theta [K], p/rho0 less its plane average [m2/s2], k [m2/s2]
+namespace ablfile
+{
+constexpr int NF = 6;
+constexpr int HEADER = 4096;
+
+// element boundaries along a direction (of the box mesh; nondim), ascending
+static std::vector<double> boundaries(const std::vector<dfloat> &x)
+{
+  auto mesh = nrs->meshV;
+  std::vector<double> mine;
+  for (int e = 0; e < mesh->Nelements; e++) {
+    const auto [lo, hi] = std::minmax_element(x.begin() + e * mesh->Np, x.begin() + (e + 1) * mesh->Np);
+    mine.push_back(*lo);
+    mine.push_back(*hi);
+  }
+  auto unique = [](std::vector<double> &v) {
+    std::sort(v.begin(), v.end());
+    const double tol = v.empty() ? 0 : 1e-8 * (1 + v.back() - v.front());
+    v.erase(std::unique(v.begin(), v.end(), [&](double a, double b) { return std::fabs(a - b) < tol; }), v.end());
+  };
+  unique(mine);
+  int n = mine.size(), size = platform->comm.mpiCommSize();
+  std::vector<int> counts(size), displs(size, 0);
+  MPI_Allgather(&n, 1, MPI_INT, counts.data(), 1, MPI_INT, platform->comm.mpiComm());
+  for (int r = 1; r < size; r++) displs[r] = displs[r - 1] + counts[r - 1];
+  std::vector<double> all(displs.back() + counts.back());
+  MPI_Allgatherv(mine.data(), n, MPI_DOUBLE, all.data(), counts.data(), displs.data(), MPI_DOUBLE, platform->comm.mpiComm());
+  unique(all);
+  return all;
+}
+
+// GLL nodes of every element between boundaries b (element-wise: shared ones repeated)
+static std::vector<double> gll(const std::vector<double> &b)
+{
+  auto mesh = nrs->meshV;
+  std::vector<double> x;
+  for (size_t e = 0; e + 1 < b.size(); e++)
+    for (int i = 0; i < mesh->Nq; i++) x.push_back(b[e] + 0.5 * (1 + mesh->gllz[i]) * (b[e + 1] - b[e]));
+  return x;
+}
+
+static std::string header(const char *kind, long long cells, int nodes, size_t profile, const std::string &extra)
+{
+  char t[1024];
+  snprintf(t, sizeof(t), "NEKABL 1\nkind %s\norder %d\ncells %lld\nnodes_per_cell %d\nprofile %zu\nfields %d\n"
+           "names u v w theta p k\ntheta_ref %.10g\nlength %.10g %.10g %.10g\n",
+           kind, nrs->meshV->N, cells, nodes, profile, NF, TREF, XLEN * LREF, ZLEN * LREF, YLEN * LREF);
+  std::string h = std::string(t) + extra + "end\n";
+  h.resize(HEADER, ' ');
+  return h;
+}
+
+struct Plane {
+  std::string name;
+  std::vector<dfloat> x, y, z; // rank 0: nondim, nekRS' axes
+  pointInterpolation_t *ip = nullptr;
+};
+} // namespace ablfile
+
+void ablFiles(double time, int tstep, const occa::memory &o_avg)
+{
+  using namespace ablfile;
+  const bool planes = PLANE_INTERVAL > 0 && !(PLANES_X.empty() && PLANES_Z.empty());
+  if (!planes && !OUTPUT_VOLUME) return;
+  const double t = time * tREF, eps = 1e-9 * (1 + t);
+  static double next = -1;
+  static bool volumeDone = false;
+  if (next < 0) { // the first output time at or after this run's start
+    next = OUTPUT_START;
+    if (planes && t > next) next += PLANE_INTERVAL * std::ceil((t - next) / PLANE_INTERVAL - 1e-9);
+    volumeDone = t > OUTPUT_START + eps; // a restart after the snapshot
+  }
+  const bool volumeNow = OUTPUT_VOLUME && !volumeDone && t >= OUTPUT_START - eps;
+  const bool planesNow = planes && t >= next - eps && t <= OUTPUT_END + eps;
+  if (!volumeNow && !planesNow) return;
+
+  auto mesh = nrs->meshV;
+  MPI_Comm comm = platform->comm.mpiComm();
+  const int rank = platform->comm.mpiRank(), Nq = mesh->Nq;
+  const dlong off = nrs->fieldOffset;
+
+  // dimensional fields on the device
+  poolDeviceMemory<dfloat> o_f(NF * off);
+  platform->linAlg->fill(o_f.size(), 0.0, o_f);
+  o_f.copyFrom(nrs->fluid->o_U, mesh->Nlocal, 0 * off, 0 * off);
+  o_f.copyFrom(nrs->fluid->o_U, mesh->Nlocal, 1 * off, 2 * off);
+  o_f.copyFrom(nrs->fluid->o_U, mesh->Nlocal, 2 * off, 1 * off);
+  o_f.copyFrom(nrs->scalar->o_S, mesh->Nlocal, 3 * off, nrs->scalar->fieldOffsetScan[0]);
+  {
+    poolDeviceMemory<dfloat> o_p(off);
+    platform->linAlg->fill(o_p.size(), 0.0, o_p);
+    o_p.copyFrom(nrs->fluid->o_P, mesh->Nlocal);
+    o_f.copyFrom(o_p, mesh->Nlocal, 4 * off);
+    planarAvg(mesh, "xz", NUMBER_ELEMENTS_X, NUMBER_ELEMENTS_Y, NUMBER_ELEMENTS_Z, 1, off, o_p);
+    auto o_fp = o_f.slice(4 * off, off);
+    platform->linAlg->axpby(mesh->Nlocal, -1.0, o_p, 1.0, o_fp);
+  }
+  if (kIndex >= 0) o_f.copyFrom(nrs->scalar->o_S, mesh->Nlocal, 5 * off, nrs->scalar->fieldOffsetScan[kIndex]);
+  const double scale[NF] = {UREF, UREF, UREF, TREF, UREF * UREF, UREF * UREF};
+  auto dimensional = [&](int k, double v) { return (k == 3) ? TREF * (1 + v) : scale[k] * v; };
+
+  static std::vector<double> bx, by, bz, yg;
+  if (by.empty()) {
+    const auto [x, y, z] = mesh->xyzHost();
+    bx = boundaries(std::vector<dfloat>(x.begin(), x.end()));
+    by = boundaries(std::vector<dfloat>(y.begin(), y.end()));
+    bz = boundaries(std::vector<dfloat>(z.begin(), z.end()));
+    yg = gll(by);
+  }
+  std::vector<double> heights(yg), theta(yg.size());
+  for (auto &h : heights) h *= LREF;
+  {
+    static pointInterpolation_t *ip = nullptr;
+    static std::vector<dfloat> yp(yg.begin(), yg.end());
+    const auto v = columnValues(ip, yp, 3, o_avg);
+    for (size_t i = 0; i < theta.size(); i++) theta[i] = TREF * (1 + v[2 * theta.size() + i]);
+  }
+
+  if (volumeNow) {
+    volumeDone = true;
+    const long long Np = mesh->Np;
+    long long mine = mesh->Nelements, first = 0, total = 0;
+    MPI_Exscan(&mine, &first, 1, MPI_LONG_LONG, MPI_SUM, comm);
+    if (rank == 0) first = 0;
+    MPI_Allreduce(&mine, &total, 1, MPI_LONG_LONG, MPI_SUM, comm);
+    std::vector<dfloat> f(NF * off);
+    o_f.copyTo(f, f.size());
+    const auto [x, y, z] = mesh->xyzHost();
+    std::vector<double> xyz(3 * mine * Np);
+    std::vector<float> data(NF * mine * Np);
+    for (long long e = 0; e < mine; e++)
+      for (int k = 0; k < Nq; k++)
+        for (int j = 0; j < Nq; j++)
+          for (int i = 0; i < Nq; i++) { // nekRS' (i, j, k) along (east, up, north): swap the last two
+            const size_t from = e * Np + i + Nq * (k + Nq * j), to = e * Np + i + Nq * (j + Nq * k);
+            xyz[3 * to] = x[from] * LREF;
+            xyz[3 * to + 1] = z[from] * LREF;
+            xyz[3 * to + 2] = y[from] * LREF;
+            for (int m = 0; m < NF; m++) data[NF * to + m] = dimensional(m, f[from + m * off]);
+          }
+    const std::string h = header("volume", total, Np, theta.size(), "");
+    if (rank == 0) std::remove("abl_volume.bin");
+    MPI_Barrier(comm);
+    MPI_File fh;
+    nekrsCheck(MPI_File_open(comm, "abl_volume.bin", MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL, &fh) != MPI_SUCCESS,
+               comm, EXIT_FAILURE, "%s\n", "cannot write abl_volume.bin");
+    const MPI_Offset atHeights = HEADER + 24 * total * Np, atTime = atHeights + 8 * heights.size();
+    const MPI_Offset atData = atTime + 8 + 8 * theta.size();
+    if (rank == 0) {
+      MPI_File_write_at(fh, 0, h.data(), h.size(), MPI_CHAR, MPI_STATUS_IGNORE);
+      MPI_File_write_at(fh, atHeights, heights.data(), heights.size(), MPI_DOUBLE, MPI_STATUS_IGNORE);
+      MPI_File_write_at(fh, atTime, &t, 1, MPI_DOUBLE, MPI_STATUS_IGNORE);
+      MPI_File_write_at(fh, atTime + 8, theta.data(), theta.size(), MPI_DOUBLE, MPI_STATUS_IGNORE);
+    }
+    MPI_Datatype cx, cf; // counts per element: no overflow of int
+    MPI_Type_contiguous(3 * Np, MPI_DOUBLE, &cx);
+    MPI_Type_contiguous(NF * Np, MPI_FLOAT, &cf);
+    MPI_Type_commit(&cx);
+    MPI_Type_commit(&cf);
+    MPI_File_write_at_all(fh, HEADER + 24 * first * Np, xyz.data(), mine, cx, MPI_STATUS_IGNORE);
+    MPI_File_write_at_all(fh, atData + 4 * NF * first * Np, data.data(), mine, cf, MPI_STATUS_IGNORE);
+    MPI_Type_free(&cx);
+    MPI_Type_free(&cf);
+    MPI_File_close(&fh);
+    if (rank == 0) printf("ABL: abl_volume.bin at t = %.6f s (step %d)\n", t, tstep);
+  }
+
+  if (planesNow) {
+    static std::vector<Plane> list;
+    if (list.empty()) {
+      auto add = [&](char axis, int i, double at) {
+        Plane p;
+        p.name = std::string("abl_plane_") + axis + std::to_string(i) + ".bin";
+        const auto h = gll(axis == 'x' ? bz : bx);
+        const size_t nh = h.size() / Nq, ny = by.size() - 1;
+        nekrsCheck(at < -1e-9 || at > (axis == 'x' ? bx : bz).back() * LREF + 1e-9, comm, EXIT_FAILURE,
+                   "output_planes_%c: %g m is outside the domain\n", axis, at);
+        if (rank == 0) {
+          for (size_t ey = 0; ey < ny; ey++)
+            for (size_t eh = 0; eh < nh; eh++)
+              for (int j = 0; j < Nq; j++)
+                for (int i = 0; i < Nq; i++) {
+                  p.x.push_back(axis == 'x' ? at / LREF : h[eh * Nq + i]);
+                  p.y.push_back(yg[ey * Nq + j]);
+                  p.z.push_back(axis == 'x' ? h[eh * Nq + i] : at / LREF);
+                }
+        }
+        p.ip = new pointInterpolation_t(mesh, comm); // never deleted, as in columnValues
+        p.ip->setPoints(p.x, p.y, p.z);
+        p.ip->find(pointInterpolation_t::VerbosityLevel::None);
+        if (rank == 0) {
+          const long long np = p.x.size(), nc = np / (Nq * Nq), record = 8 + 8 * theta.size() + 4 * NF * np;
+          const long long start = HEADER + 24 * np + 8 * heights.size();
+          // a restart: keep the records before now
+          long long keep = 0;
+          if (FILE *fp = fopen(p.name.c_str(), "rb")) {
+            double tr;
+            while (!fseek(fp, start + keep * record, SEEK_SET) && fread(&tr, 8, 1, fp) == 1 && tr < t - eps) keep++;
+            fseek(fp, 0, SEEK_END);
+            while (keep > 0 && start + keep * record > ftell(fp)) keep--; // an incomplete last one
+            fclose(fp);
+          }
+          if (keep > 0) {
+            nekrsCheck(truncate(p.name.c_str(), start + keep * record), MPI_COMM_SELF, EXIT_FAILURE, "cannot truncate %s\n", p.name.c_str());
+            printf("ABL: %s continues after %lld records\n", p.name.c_str(), keep);
+          } else {
+            char extra[64];
+            snprintf(extra, sizeof(extra), "plane %c %.10g\n", axis == 'x' ? 'x' : 'y', at);
+            const std::string hd = header("plane", nc, Nq * Nq, theta.size(), extra);
+            std::vector<double> xyz(3 * np);
+            for (long long n = 0; n < np; n++) {
+              xyz[3 * n] = p.x[n] * LREF;
+              xyz[3 * n + 1] = p.z[n] * LREF;
+              xyz[3 * n + 2] = p.y[n] * LREF;
+            }
+            FILE *fp = fopen(p.name.c_str(), "wb");
+            nekrsCheck(!fp, MPI_COMM_SELF, EXIT_FAILURE, "cannot write %s\n", p.name.c_str());
+            fwrite(hd.data(), 1, hd.size(), fp);
+            fwrite(xyz.data(), 8, xyz.size(), fp);
+            fwrite(heights.data(), 8, heights.size(), fp);
+            fclose(fp);
+          }
+        }
+        list.push_back(p);
+      };
+      for (size_t i = 0; i < PLANES_X.size(); i++) add('x', i, PLANES_X[i]);
+      for (size_t i = 0; i < PLANES_Z.size(); i++) add('z', i, PLANES_Z[i]);
+    }
+    for (auto &p : list) {
+      const size_t np = p.x.size();
+      poolDeviceMemory<dfloat> o_out(std::max<size_t>(1, NF * np));
+      p.ip->eval(NF, off, o_f, np, o_out);
+      if (rank == 0) {
+        std::vector<dfloat> v(NF * np);
+        o_out.copyTo(v, v.size());
+        std::vector<float> data(NF * np);
+        for (size_t n = 0; n < np; n++)
+          for (int m = 0; m < NF; m++) data[NF * n + m] = dimensional(m, v[n + m * np]);
+        FILE *fp = fopen(p.name.c_str(), "ab");
+        bool ok = fp && fwrite(&t, 8, 1, fp) == 1 && fwrite(theta.data(), 8, theta.size(), fp) == theta.size() &&
+                  fwrite(data.data(), 4, data.size(), fp) == data.size();
+        if (fp) ok = (fclose(fp) == 0) && ok;
+        nekrsCheck(!ok, MPI_COMM_SELF, EXIT_FAILURE, "cannot write %s\n", p.name.c_str());
+      }
+    }
+    while (next <= t + eps) next += PLANE_INTERVAL;
+  }
+}
+
 void UDF_ExecuteStep(double time, int tstep)
 {
   {
@@ -1064,15 +1356,28 @@ void UDF_ExecuteStep(double time, int tstep)
     return v;
   }();
 
-  enum wall { thts = 0, magU = 1, temp = 2, uTau = 3, thetaTau = 4 };
+  enum wall { thts = 0, magU = 1, temp = 2, uTau = 3, thetaTau = 4, dirX = 5, dirZ = 6 };
   std::vector<dfloat> wallData(platform->app->bc->o_usrwrk.size());
   double uT = 0, thT = 0;
   {
     wallData[wall::thts] = T0S + SCOOLRATE * time;
     wallData[wall::magU] = std::sqrt(avgUWallValues[0] * avgUWallValues[0] + avgUWallValues[1] * avgUWallValues[1]);
     wallData[wall::temp] = avgUWallValues[2];
-    const double dT = wallData[wall::temp] - (wallData[wall::thts] - 1.);
-    wallModel(wallData[wall::magU], dT, uT, thT);
+    double uMO = wallData[wall::magU], tMO = wallData[wall::temp];
+    if (WALL_SAMPLE > 0) {
+      // the traction is uniform, along this wind
+      static pointInterpolation_t *ip = nullptr;
+      static std::vector<dfloat> yp{static_cast<dfloat>(WALL_SAMPLE / LREF)};
+      const auto v = columnValues(ip, yp, 3, o_avg);
+      uMO = std::hypot(v[0], v[1]);
+      tMO = v[2];
+      if (uMO > 0) {
+        wallData[wall::dirX] = v[0] / uMO;
+        wallData[wall::dirZ] = v[1] / uMO;
+      }
+    }
+    const double dT = tMO - (wallData[wall::thts] - 1.);
+    wallModel(uMO, dT, uT, thT);
     wallData[wall::uTau] = uT;
     wallData[wall::thetaTau] = thT;
   }
@@ -1155,6 +1460,7 @@ void UDF_ExecuteStep(double time, int tstep)
     }
     while (nextThetaProfile <= time * tREF) nextThetaProfile += THETA_PROFILE_INTERVAL;
   }
+  ablFiles(time, tstep, o_avg);
   o_avg.clear();
 
   ablStatistics(time, tstep, uT, thT, rLength);

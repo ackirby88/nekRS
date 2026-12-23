@@ -87,7 +87,9 @@ is there in principle).
 * Sponge: `sponge rayleigh_mean` relaxes u, w to their plane averages and v to 0 above `sponge_start` (damps
   fluctuations only, for the controller-driven cases; not used by the presets).
 * Ground: planar-averaged Monin-Obukhov at `z1` (the plane-averaged ground values stand for z1, as in the
-  example). `surface_mode cooling` (`surface_theta`, `surface_cooling_rate` K/h) or `flux`
+  example), or, with `wall_sample_height` h [m] > 0, from the plane averages at h above the ground nodes, at the
+  height z1 + h (dg4est's `abl_wall_sample_height`); the traction (along the wind there) and the heat flux
+  are then uniform. `surface_mode cooling` (`surface_theta`, `surface_cooling_rate` K/h) or `flux`
   (`surface_heat_flux` K m/s, > 0 heats). Stable: linear functions (`beta_m beta_h`), the example's closed
   form with prescribed temperature; unstable: Businger-Dyer (`gamma_m gamma_h`), fixed-point iteration.
 * Closure: `mfev` (the example: `regularization = hpfrt` plus the mean-field eddy viscosity), `smagorinsky`
@@ -147,7 +149,23 @@ Cost (A100, 0.8 M points, one rank per GPU): about 0.03 s per step. Two ranks on
 were several times slower per step (0.07-0.17 s; host-staged MPI, `MPICH_GPU_SUPPORT_ENABLED=0`): run these
 coarse cases on one GPU each.
 
+## Files for dg4est
+A stand-alone run writes what a dg4est run through WAKE3D needs, one-way: planes in time for its open boundaries
+and one volume snapshot for its initial field.
+
+    output_planes_x = 0 400          # m east; one file per plane: abl_plane_x0.bin, abl_plane_x1.bin
+    output_planes_z = 0 400          # m north: abl_plane_z0.bin, ...
+    output_plane_interval = 2.5      # s
+    output_start_time = 28800        # s
+    output_end_time = 32400          # s
+    output_volume = 1                # abl_volume.bin at the first step from output_start_time
+
+Contents ("NEKABL 1", described in `abl.udf`): whole elements on GLL nodes, axes east, north, up, SI units; u, v, w,
+theta, p/rho0 less its plane average, k (0 without M84), and the plane-averaged theta per record. A restart
+continues the plane files after the last record before its start. `check_files.py` checks them, and thins them in
+time. WAKE3D reads them with `precursor_volume_file` and `precursor_plane_files` (its README).
+
 ## Not yet
-* Kynema's precursor samples the wall model at `log_law_height` (5 m); ours takes the plane averages at the
-  ground nodes as standing for `z1`, as the example does.
-* Boundary planes and volume snapshots for dg4est (Phase 11); spectra and integral length scales.
+* Kynema's precursor samples the wall model at `log_law_height` (5 m); the presets still take the plane averages
+  at the ground nodes as standing for `z1`, as the example does (`wall_sample_height` changes that).
+* Spectra and integral length scales.
